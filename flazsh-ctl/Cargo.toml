@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "flazsh-ctl"
 description = "flazsh query/admin CLI"
 version.workspace = true

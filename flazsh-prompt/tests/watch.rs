@@ -486,6 +486,7 @@ fn exact_file_groups_ignore_reads_unrelated_parent_entries_and_git_registration(
 
 /// Drains until a marker write to a tracked path is seen; everything the watcher
 /// admitted earlier has been delivered by then, so "no event" is then conclusive.
+#[cfg(target_os = "macos")]
 fn barrier(handle: &watch::Handle, fixture: &Fixture, text: &str) -> Vec<Invalidation> {
     std::fs::write(fixture.0.join("src/tracked"), text).unwrap();
     let mut seen = Vec::new();

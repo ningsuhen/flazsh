@@ -102,35 +102,20 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      id-token: write
-    env:
-      # Dependency order: each crate depends only on crates listed before it.
-      CRATES: flazsh-env flazsh-history flazsh-prompt flazsh-service flazsh
     steps:
       - uses: actions/checkout@v5
 
       - name: Install toolchain
         run: rustup toolchain install 1.97.1 --profile minimal
 
-      - name: Dry run each crate
-        # --no-verify: on a first release the path dependencies are not on crates.io yet.
-        run: |
-          for crate in $CRATES; do
-            cargo publish --dry-run --no-verify --locked -p "$crate"
-          done
+      - name: Dry run the workspace publish
+        run: cargo publish --dry-run --workspace --locked
 
-      # To verify (C-4): crates.io trusted publishing for first-time crates. Remove this note once confirmed.
-      - name: Authenticate with crates.io (trusted publishing)
-        id: auth
-        uses: rust-lang/crates-io-auth-action@v1
-
-      - name: Publish in dependency order
+      # Trusted publishing comes later, once these crates exist on crates.io.
+      - name: Publish the workspace
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: |
-          for crate in $CRATES; do
-            cargo publish --locked -p "$crate"
-          done
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --workspace --locked
 
   homebrew:
     needs: release

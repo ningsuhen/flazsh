@@ -39,6 +39,7 @@ impl Sample {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn ticks_to_ns(ticks: u64, numerator: u32, denominator: u32) -> Option<u64> {
     if denominator == 0 {
         return None;
@@ -149,6 +150,7 @@ pub fn report_delta(label: &str, before: Option<Sample>, after: Option<Sample>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     #[test]
     fn mach_ticks_use_rational_timebase_and_overflow_is_missing() {
         assert_eq!(ticks_to_ns(24_000_000, 125, 3), Some(1_000_000_000));

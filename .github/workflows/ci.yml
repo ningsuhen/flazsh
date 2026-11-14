@@ -41,3 +41,61 @@ jobs:
         run: |
           ulimit -n 4096
           cargo test --workspace --locked --no-fail-fast
+
+  setup:
+    name: setup (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install zsh and git
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh git curl
+
+      - name: Install toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Build in release mode
+        run: cargo build --release --locked -p flazsh -p flazsh-ctl
+
+      - name: Fresh setups load their plugins in an interactive shell
+        run: |
+          set -eu
+          check() {
+            name=$1
+            home=$2
+            HOME="$home" zsh -i -c 'exit 0'
+            HOME="$home" zsh -i -c '(( $+functions[_zsh_autosuggest_start] )) && (( $+functions[_zsh_highlight] ))'
+            echo "ok  $name"
+          }
+
+          vanilla=$(mktemp -d)
+          git clone --depth 1 https://github.com/zsh-users/zsh-autosuggestions "$vanilla/zsh-autosuggestions"
+          git clone --depth 1 https://github.com/zsh-users/zsh-syntax-highlighting "$vanilla/zsh-syntax-highlighting"
+          printf '%s\n' \
+            "source $vanilla/zsh-autosuggestions/zsh-autosuggestions.zsh" \
+            "source $vanilla/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh" > "$vanilla/.zshrc"
+          check vanilla "$vanilla"
+
+          omz=$(mktemp -d)
+          curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh -o "$omz/install.sh"
+          HOME="$omz" RUNZSH=no CHSH=no sh "$omz/install.sh" --unattended
+          git clone --depth 1 https://github.com/zsh-users/zsh-autosuggestions "$omz/.oh-my-zsh/custom/plugins/zsh-autosuggestions"
+          git clone --depth 1 https://github.com/zsh-users/zsh-syntax-highlighting "$omz/.oh-my-zsh/custom/plugins/zsh-syntax-highlighting"
+          sed -i 's/^plugins=.*/plugins=(git zsh-autosuggestions zsh-syntax-highlighting)/' "$omz/.zshrc"
+          check oh-my-zsh "$omz"
+
+          zinit=$(mktemp -d)
+          git clone --depth 1 https://github.com/zdharma-continuum/zinit "$zinit/.local/share/zinit/zinit.git"
+          printf '%s\n' \
+            "source $zinit/.local/share/zinit/zinit.git/zinit.zsh" \
+            "zinit light zsh-users/zsh-autosuggestions" \
+            "zinit light zsh-users/zsh-syntax-highlighting" > "$zinit/.zshrc"
+          check zinit "$zinit"
+
+      - name: The release binaries exist
+        run: |
+          test -x target/release/flazsh
+          test -x target/release/flazsh-ctl

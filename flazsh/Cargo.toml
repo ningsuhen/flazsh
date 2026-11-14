@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+# The integration tests drive sibling tools and the zsh module from the repository.
+exclude = ["tests"]
 
 [lib]
 name = "flazsh"
@@ -22,10 +28,10 @@ parking_lot.workspace = true
 memchr.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-flazsh-prompt = { path = "../flazsh-prompt" }
-flazsh-history = { path = "../flazsh-history" }
-flazsh-service = { path = "../flazsh-service" }
-flazsh-env = { path = "../flazsh-env" }
+flazsh-prompt = { path = "../flazsh-prompt", version = "0.1.0" }
+flazsh-history = { path = "../flazsh-history", version = "0.1.0" }
+flazsh-service = { path = "../flazsh-service", version = "0.1.0" }
+flazsh-env = { path = "../flazsh-env", version = "0.1.0" }
 
 # Lanes (added as they land):
 # git2.workspace = true        # step 1: prompt/git

@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "flazsh-harness"
 description = "flazsh benchmark harness: N-client soak against any flazsh-protocol daemon"
 version.workspace = true

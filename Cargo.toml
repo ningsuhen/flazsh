@@ -7,6 +7,9 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["Ning Waikhom"]
+repository = "https://github.com/ningsuhen/flazsh"
+keywords = ["zsh", "shell", "history", "prompt", "daemon"]
+categories = ["command-line-utilities"]
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt", "net", "io-util", "time", "macros", "signal", "fs"] }

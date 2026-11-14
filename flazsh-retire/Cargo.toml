@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "flazsh-retire"
 description = "Staged, reversible removal of the plugins flazsh replaces, plus a one-time history import"
 version.workspace = true
