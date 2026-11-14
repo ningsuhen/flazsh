@@ -49,6 +49,8 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
 
       - name: Check the tag matches the crate version
         run: |
@@ -92,18 +94,22 @@ jobs:
       - name: Create the release and upload assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
           gh release upload "$TAG" dist/* --clobber
 
   crates:
     needs: build
-    runs-on: ubuntu-latest
+    # Packaging verifies by building the crates; the daemon links on macOS today.
+    runs-on: macos-15
     timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
 
       - name: Install toolchain
         run: rustup toolchain install 1.97.1 --profile minimal
@@ -125,6 +131,8 @@ jobs:
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
 
       - uses: actions/checkout@v5
         with:
@@ -171,6 +179,8 @@ jobs:
       GH_TOKEN: ${{ secrets.APT_TOKEN }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
 
       - uses: actions/download-artifact@v4
         with:
