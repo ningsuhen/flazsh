@@ -1,0 +1,16 @@
+[package]
+name = "flazsh-env"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Bounded typed asynchronous direnv export cache"
+
+[dependencies]
+base64 = "0.22"
+flate2 = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror.workspace = true
+tokio = { version = "1", features = ["sync"] }

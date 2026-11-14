@@ -1,0 +1,14 @@
+[package]
+name = "flazsh-client-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.97.1"
+description = "Allocation-free checked codec for the native zsh client"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = []
+module = []

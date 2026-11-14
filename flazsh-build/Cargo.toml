@@ -1,0 +1,12 @@
+[package]
+name = "flazsh-build"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+libc.workspace = true
+
+[[bin]]
+name = "flazsh-build"
+path = "src/main.rs"

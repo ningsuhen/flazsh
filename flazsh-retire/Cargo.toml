@@ -1,0 +1,18 @@
+[package]
+name = "flazsh-retire"
+description = "Staged, reversible removal of the plugins flazsh replaces, plus a one-time history import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "flazsh-retire"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+flazsh-cutover = { path = "../flazsh-cutover" }
+flazsh-history = { path = "../flazsh-history" }
+rusqlite.workspace = true

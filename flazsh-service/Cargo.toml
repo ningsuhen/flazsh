@@ -1,0 +1,13 @@
+[package]
+name = "flazsh-service"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Bounded asynchronous daemon history service"
+
+[dependencies]
+flazsh-history = { path = "../flazsh-history" }
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
+tokio = { version = "1", features = ["sync"] }
+thiserror.workspace = true
+libc.workspace = true

@@ -1,0 +1,258 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release, such as v0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  RUSTUP_TOOLCHAIN: "1.97.1"
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  # Linux legs join the matrix only when LINUX_ENABLED is true.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - id: matrix
+        env:
+          LINUX_ENABLED: ${{ vars.LINUX_ENABLED }}
+        run: |
+          mac='{"target":"aarch64-apple-darwin","runner":"macos-15"},{"target":"x86_64-apple-darwin","runner":"macos-15"}'
+          linux='{"target":"x86_64-unknown-linux-gnu","runner":"ubuntu-latest"},{"target":"aarch64-unknown-linux-gnu","runner":"ubuntu-24.04-arm"}'
+          legs="$mac"
+          if [ "$LINUX_ENABLED" = "true" ]; then legs="$mac,$linux"; fi
+          echo "matrix={\"include\":[$legs]}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check the tag matches the crate version
+        run: |
+          version="${TAG#v}"
+          grep -q "^version = \"${version}\"$" Cargo.toml
+
+      - name: Install toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal --target "${{ matrix.target }}"
+
+      - name: Build release binaries
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p flazsh -p flazsh-ctl
+
+      - name: Package and checksum
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          asset="flazsh-${TAG}-${TARGET}"
+          mkdir -p "$RUNNER_TEMP/$asset" dist
+          cp "target/${TARGET}/release/flazsh" "target/${TARGET}/release/flazsh-ctl" "$RUNNER_TEMP/$asset/"
+          tar -C "$RUNNER_TEMP" -czf "dist/$asset.tar.gz" "$asset"
+          echo "$(openssl dgst -sha256 -r "dist/$asset.tar.gz" | cut -d' ' -f1)  $asset.tar.gz" > "dist/$asset.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Create the release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
+          gh release upload "$TAG" dist/* --clobber
+
+  crates:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # Dependency order: each crate depends only on crates listed before it.
+      CRATES: flazsh-env flazsh-history flazsh-prompt flazsh-service flazsh
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Dry run each crate
+        # --no-verify: on a first release the path dependencies are not on crates.io yet.
+        run: |
+          for crate in $CRATES; do
+            cargo publish --dry-run --no-verify --locked -p "$crate"
+          done
+
+      # To verify (C-4): crates.io trusted publishing for first-time crates. Remove this note once confirmed.
+      - name: Authenticate with crates.io (trusted publishing)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          for crate in $CRATES; do
+            cargo publish --locked -p "$crate"
+          done
+
+  homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ningsuhen/homebrew-tap
+          token: ${{ secrets.TAP_TOKEN }}
+          path: tap
+
+      - name: Render the formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist tap/Formula
+          gh release download "$TAG" --dir dist --pattern "*-apple-darwin.tar.gz.sha256"
+          arm=$(cut -d' ' -f1 "dist/flazsh-${TAG}-aarch64-apple-darwin.tar.gz.sha256")
+          intel=$(cut -d' ' -f1 "dist/flazsh-${TAG}-x86_64-apple-darwin.tar.gz.sha256")
+          sed \
+            -e "s|@VERSION@|${TAG#v}|g" \
+            -e "s|@TAG@|${TAG}|g" \
+            -e "s|@SHA256_ARM64@|${arm}|" \
+            -e "s|@SHA256_X86_64@|${intel}|" \
+            packaging/homebrew/flazsh.rb.tmpl > tap/Formula/flazsh.rb
+
+      - name: Commit the formula
+        working-directory: tap
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          git config user.name "Ning Waikhom"
+          git config user.email "$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')"
+          git add Formula/flazsh.rb
+          if git diff --cached --quiet; then
+            echo "Formula unchanged"
+            exit 0
+          fi
+          git commit -m "flazsh ${TAG}"
+          git push
+
+  apt:
+    needs: build
+    if: vars.APT_ENABLED == 'true' && vars.LINUX_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ secrets.APT_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*-unknown-linux-gnu
+          merge-multiple: true
+          path: dist
+
+      - name: Install tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y apt-utils
+          cargo install cargo-deb --locked
+
+      - name: Build .deb packages
+        run: |
+          maintainer="Ning Waikhom <$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')>"
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            mkdir -p "target/${target}/release"
+            tar -xzf "dist/flazsh-${TAG}-${target}.tar.gz" -C "target/${target}/release" --strip-components=1
+            cargo deb --no-build -p flazsh --target "$target" --maintainer "$maintainer" --output debs/
+          done
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ningsuhen/apt
+          ref: gh-pages
+          token: ${{ secrets.APT_TOKEN }}
+          path: apt-repo
+
+      - name: Update and sign the apt indexes
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p apt-repo/pool/main/f/flazsh
+          cp debs/*.deb apt-repo/pool/main/f/flazsh/
+          cd apt-repo
+          rm -f dists/stable/Release dists/stable/Release.gpg dists/stable/InRelease
+          for arch in amd64 arm64; do
+            mkdir -p "dists/stable/main/binary-${arch}"
+            apt-ftparchive --arch "$arch" packages pool > "dists/stable/main/binary-${arch}/Packages"
+            gzip -9kf "dists/stable/main/binary-${arch}/Packages"
+          done
+          apt-ftparchive \
+            -o APT::FTPArchive::Release::Origin=flazsh \
+            -o APT::FTPArchive::Release::Label=flazsh \
+            -o APT::FTPArchive::Release::Suite=stable \
+            -o APT::FTPArchive::Release::Codename=stable \
+            -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
+            -o APT::FTPArchive::Release::Components=main \
+            release dists/stable > dists/stable/Release
+          echo "$APT_SIGNING_KEY" | gpg --batch --import
+          keyid=$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
+          gpg --batch --yes -u "$keyid" --clearsign -o dists/stable/InRelease dists/stable/Release
+          gpg --batch --yes -u "$keyid" -abs -o dists/stable/Release.gpg dists/stable/Release
+          gpg --batch --yes --armor --export "$keyid" > key.asc
+
+      - name: Publish to gh-pages
+        working-directory: apt-repo
+        run: |
+          git config user.name "Ning Waikhom"
+          git config user.email "$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Repo unchanged"
+            exit 0
+          fi
+          git commit -m "flazsh ${TAG}"
+          git push origin gh-pages

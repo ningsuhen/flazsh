@@ -1,0 +1,27 @@
+# Rendered by the release workflow: @VERSION@, @TAG@ and the per-architecture sums.
+class Flazsh < Formula
+  desc "One Rust daemon for stock zsh: prompt, Git state, suggestions and history search"
+  homepage "https://github.com/ningsuhen/flazsh"
+  version "@VERSION@"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/ningsuhen/flazsh/releases/download/@TAG@/flazsh-@TAG@-aarch64-apple-darwin.tar.gz"
+      sha256 "@SHA256_ARM64@"
+    end
+    on_intel do
+      url "https://github.com/ningsuhen/flazsh/releases/download/@TAG@/flazsh-@TAG@-x86_64-apple-darwin.tar.gz"
+      sha256 "@SHA256_X86_64@"
+    end
+  end
+
+  def install
+    bin.install "flazsh", "flazsh-ctl"
+  end
+
+  test do
+    assert_predicate bin/"flazsh", :executable?
+    assert_predicate bin/"flazsh-ctl", :executable?
+  end
+end

@@ -1,0 +1,11 @@
+[package]
+name = "flazsh-history"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Durable, replay-safe histdb storage and shared search for flazsh"
+
+[dependencies]
+memchr = "2"
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
+thiserror.workspace = true

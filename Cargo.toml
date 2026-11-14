@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["flazsh", "flazsh-ctl", "flazsh-harness", "flazsh-prompt", "flazsh-history", "flazsh-service", "flazsh-build", "flazsh-env", "flazsh-client-core", "flazsh-retire", "flazsh-cutover"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Ning Waikhom"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "macros", "signal", "fs"] }
+libc = "0.2"
+anyhow = "1"
+thiserror = "2"
+parking_lot = "0.12"
+memchr = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind" # background lane relies on catch_unwind
+strip = true

@@ -1,0 +1,17 @@
+[package]
+name = "flazsh-harness"
+description = "flazsh benchmark harness: N-client soak against any flazsh-protocol daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "flazsh-harness"
+path = "src/main.rs"
+
+[dependencies]
+flazsh = { path = "../flazsh" }
+tokio.workspace = true
+anyhow.workspace = true
+libc.workspace = true

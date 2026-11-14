@@ -1,0 +1,23 @@
+# Rust
+target/
+/flazsh-history/Cargo.lock
+/flazsh-prompt/Cargo.lock
+
+# Zig module build artifacts (built against a zsh 5.9 source tree, not committed)
+flazsh-module/*.so
+flazsh-module/*.o
+flazsh-module/*.mdh
+flazsh-module/*.mdhi
+flazsh-module/*.mdhs
+flazsh-module/*.epro
+flazsh-module/*.pro
+flazsh-module/*.export
+flazsh-module/*.syms
+
+# Local scratch / bench output
+.tmp/
+.venv/
+__pycache__/
+*.zwc
+*.log
+bench-out/

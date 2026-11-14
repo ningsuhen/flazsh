@@ -1,0 +1,37 @@
+[package]
+name = "flazsh"
+description = "flazsh daemon: one Rust/tokio daemon serving every zsh shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "flazsh"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flazsh"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true
+libc.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+memchr.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+flazsh-prompt = { path = "../flazsh-prompt" }
+flazsh-history = { path = "../flazsh-history" }
+flazsh-service = { path = "../flazsh-service" }
+flazsh-env = { path = "../flazsh-env" }
+
+# Lanes (added as they land):
+# git2.workspace = true        # step 1: prompt/git
+# rusqlite.workspace = true    # step 3: history
+# notify.workspace = true      # step 1: git watch
+# notify-debouncer-mini.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
