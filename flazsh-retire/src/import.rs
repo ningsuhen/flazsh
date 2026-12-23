@@ -15,12 +15,30 @@ pub struct Entry {
     pub status: i64,
 }
 
+/// zsh writes its history file metafied: a byte it reserves (NUL, 0x83 to 0xa2) is stored as
+/// `Meta` (0x83) and the byte XOR 32. UTF-8 continuation bytes fall in that range, so an arrow,
+/// most CJK and every emoji arrive escaped. Undo it as zsh does when it reads a line; a lone
+/// `Meta` at the end of a line is kept.
+fn unmetafy(line: &[u8]) -> Vec<u8> {
+    const META: u8 = 0x83;
+    let mut plain = Vec::with_capacity(line.len());
+    let mut bytes = line.iter().copied();
+    while let Some(byte) = bytes.next() {
+        plain.push(match byte {
+            META => bytes.next().map_or(META, |escaped| escaped ^ 32),
+            _ => byte,
+        });
+    }
+    plain
+}
+
 /// Parse a zsh history file: plain lines or `: <start>:<duration>;<command>`
 /// (EXTENDED_HISTORY), where a trailing backslash continues the command.
 pub fn parse_histfile(bytes: &[u8]) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut open = false;
     for raw in bytes.split(|&b| b == b'\n') {
+        let raw = &unmetafy(raw)[..];
         if open {
             let last = entries.last_mut().expect("open entry exists");
             last.command.pop(); // the continuation backslash

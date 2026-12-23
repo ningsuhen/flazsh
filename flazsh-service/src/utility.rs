@@ -26,7 +26,8 @@ impl LocalStore {
         )?)?;
         connection.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;
             CREATE TABLE IF NOT EXISTS flazsh_context_labels(project_root BLOB PRIMARY KEY,project_type TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS flazsh_utility_events(session TEXT NOT NULL,event_id INTEGER NOT NULL,payload BLOB NOT NULL,eligible INTEGER NOT NULL,shown INTEGER NOT NULL,useful INTEGER NOT NULL,saved INTEGER NOT NULL,corrections INTEGER NOT NULL,cancelled INTEGER NOT NULL,PRIMARY KEY(session,event_id));")?;
+            CREATE TABLE IF NOT EXISTS flazsh_utility_events(session TEXT NOT NULL,event_id INTEGER NOT NULL,payload BLOB NOT NULL,eligible INTEGER NOT NULL,shown INTEGER NOT NULL,useful INTEGER NOT NULL,saved INTEGER NOT NULL,corrections INTEGER NOT NULL,cancelled INTEGER NOT NULL,PRIMARY KEY(session,event_id));
+            CREATE TABLE IF NOT EXISTS flazsh_gate_impressions(session TEXT NOT NULL,event_id INTEGER NOT NULL,permille INTEGER NOT NULL,PRIMARY KEY(session,event_id));")?;
         Ok(Self { connection })
     }
     /// Make room for one label. A full table used to refuse every new project root with Busy,
@@ -136,6 +137,23 @@ impl LocalStore {
             match event {
                 UtilityEvent::EligibleCommand => metrics.eligible_command(),
                 UtilityEvent::Episode(feedback) => metrics.observe(feedback),
+            }
+            // The show gate's estimate when this ghost was shown, to check it against
+            // what was accepted. Absent after a daemon restart; never part of the replay key.
+            if let UtilityEvent::Episode(feedback) = event {
+                let shown = &feedback.impression;
+                let key = flazsh_history::suggest::ShownKey {
+                    command_id: shown.candidate_id,
+                    catalog_generation: shown.catalog_generation,
+                    context_generation: shown.context_generation,
+                    prefix_chars: shown.prefix_chars,
+                };
+                if let Some(permille) = flazsh_history::suggest::shown_estimate(&key) {
+                    transaction.execute(
+                        "INSERT OR IGNORE INTO flazsh_gate_impressions(session,event_id,permille) VALUES(?1,?2,?3)",
+                        params![session, *event_id as i64, i64::from(permille)],
+                    )?;
+                }
             }
             transaction.execute("INSERT INTO flazsh_utility_events(session,event_id,payload,eligible,shown,useful,saved,corrections,cancelled) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![session,*event_id as i64,payload,metrics.eligible_commands as i64,metrics.shown_episodes as i64,metrics.useful_executed_accepts as i64,metrics.estimated_saved_keys,metrics.correction_actions as i64,metrics.cancelled_episodes as i64])?;
         }
@@ -320,6 +338,51 @@ mod tests {
             event_id: id,
             event,
         }
+    }
+    #[test]
+    fn an_impression_is_stored_with_the_gate_estimate_it_was_shown_with() {
+        use flazsh_history::suggest::Suggestion;
+        let shown = Suggestion {
+            command_id: 31_337_001,
+            text: std::sync::Arc::from(&b"cargo test --workspace"[..]),
+            catalog_generation: 9,
+            context_generation: 4,
+            policy_version: flazsh_history::suggest::POLICY_VERSION,
+            score: 9.0,
+            gap: 4.0,
+            candidates: 2,
+            contextual: true,
+        };
+        assert!(shown.confident(b"carg"));
+        let expected = (shown.show_probability(b"carg") * 1000.0).round() as i64;
+        let impression = |candidate_id| Impression {
+            episode_id: 1,
+            candidate_id,
+            policy_version: flazsh_history::suggest::POLICY_VERSION,
+            catalog_generation: 9,
+            context_generation: 4,
+            prefix_chars: 4,
+            candidate_chars: 22,
+            shown_at_ms: 1,
+        };
+        let finished = |candidate_id| {
+            let mut episode = Episode::shown(impression(candidate_id)).unwrap();
+            episode.accept(18);
+            UtilityEvent::Episode(episode.finish(Some(1), 18))
+        };
+        let mut store = store();
+        store.record("gate", 1, &finished(31_337_001)).unwrap();
+        // A ghost this process never showed (e.g. before a restart) is stored without one.
+        store.record("gate", 2, &finished(31_337_002)).unwrap();
+        let rows: Vec<(i64, i64)> = store
+            .connection
+            .prepare("SELECT event_id,permille FROM flazsh_gate_impressions ORDER BY event_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![(1, expected)]);
     }
     #[test]
     fn utility_batch_is_atomic_and_replay_exact_including_conflicts_within_batch() {

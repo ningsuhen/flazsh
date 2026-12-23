@@ -13,10 +13,17 @@ path = "src/main.rs"
 
 [dependencies]
 flazsh = { path = "../flazsh" }
+flazsh-history = { path = "../flazsh-history" }
+flazsh-hints = { path = "../flazsh-hints" }
 tokio.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 unicode-width = "0.2"
+flazsh-metrics = { path = "../flazsh-metrics", features = ["report"] }
+serde_json = "1"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

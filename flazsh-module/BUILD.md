@@ -12,7 +12,10 @@ headers and the Rust core header (Zig no longer has `@cImport`), compiles the ad
 with `zig build-obj -O ReleaseSafe`, and links it with the system `cc` exactly like the old
 C bundle: `-Wl,-dead_strip -Wl,-exported_symbols_list,exports.txt`, so `nm -gU flazsh.so`
 shows only `setup_ features_ enables_ boot_ cleanup_ finish_`. Override the compiler with
-`ZIG=`. `ZSH_SOURCE` must be a 5.9-era tree (zsh master lacks the `RESTRICTED` enum).
+`ZIG=`. On Linux the Makefile targets `<arch>-linux-gnu`, compiles with `-fPIC` and links
+`-shared -Wl,--version-script` (generated from `exports.txt`; check with
+`nm -D --defined-only flazsh.so`); override `ZIG_TARGET=`, `CARGO_TOOLCHAIN=` or
+`CARGO_FLAGS=` if needed. `ZSH_SOURCE` must be a 5.9-era tree (zsh master lacks the `RESTRICTED` enum).
 
 Panics: `flazsh.zig` installs `std.debug.no_panic` (a failed safety check traps; no trace
 buffer, ~150 KB smaller). Reachable panics are bugs. `make test-zig` (Debug, all checks
@@ -82,3 +85,14 @@ Cost and saving: `flazsh-build/benchmarks/allocator_guard.py`.
 
 Per-shell leak soak (one PTY shell must not grow with use):
 `python flazsh-build/benchmarks/shell_soak.py`.
+
+## Linux release and cross builds
+
+`scripts/package-linux.sh <x86_64|aarch64>` builds against the headers in Ubuntu's `zsh-dev` deb
+(pinned version and sha256 in the script): `ZSH_SOURCE=<extract>/usr/include/zsh`,
+`ZSH_INCLUDE="<extract>/usr/include flazsh-module/shim"`. The deb's `config.h` enables libcap and
+ncurses, whose headers the module never uses, so `shim/` supplies empty stand-ins. Cross builds set
+`RUST_TARGET=<triple>` (core library under `target/client-core-module/<triple>/release`),
+`ZIG_TARGET=<arch>-linux-gnu.2.39` and `CC="zig cc -target ..."`; Rust binaries link through a zig-cc
+wrapper the script writes. `rust-toolchain.toml` names a macOS host triple, so the script sets
+`RUSTUP_TOOLCHAIN=1.97.1`.

@@ -5,6 +5,7 @@
 
 use crate::framing::{encode, Frame};
 use crate::state::{DaemonState, PROTOCOL_VERSION};
+use std::os::unix::ffi::OsStrExt;
 
 /// Request operation names (client → daemon).
 pub mod op {
@@ -12,6 +13,7 @@ pub mod op {
     pub const PING: &str = "PING";
     pub const PROMPT_CONTEXT: &str = "PROMPT_CONTEXT";
     pub const CHPWD: &str = "CHPWD";
+    pub const STATUS: &str = "STATUS";
 }
 
 /// Response / push operation names (daemon → client).
@@ -61,7 +63,7 @@ pub fn handle_hello(reqid: u64, frame: &Frame, state: &DaemonState) -> (Option<u
         caps.push_str(",prompt");
     }
     if state.history().is_some() {
-        caps.push_str(",suggest,search,detail,jump");
+        caps.push_str(",suggest,search,detail,jump,completion");
     }
     if state.history_writable() {
         caps.push_str(",hist,gap-audit");
@@ -106,12 +108,121 @@ pub fn dispatch(reqid: u64, frame: &Frame, session_id: u64, state: &DaemonState)
             }
             reply(&mut out, frame, "OK", &[]);
         }
+        op::STATUS => {
+            if !state.status_enabled() {
+                return error(reqid, "STATUS disabled (set FLAZSH_STATUS=on)");
+            }
+            return handle_status(reqid, frame, session_id, state);
+        }
         // Not implemented in step 0 — uniform error so the client fails open.
         other => {
             let msg = format!("op `{other}` not implemented in this build");
             encode(&mut out, reqid, resp::ERROR, &[msg.as_ref()]);
         }
     }
+    out
+}
+
+/// STATUS (PROTOCOL.md): the session's per-pane state — directory, cached git
+/// state, and the last prompt's exit status and background jobs. A pure cache
+/// read: it never schedules a git job, so a status bar polling it adds no work.
+///
+/// Request: the F0–F3 prefix, then optional F4 `cwd` (bytes; empty or absent
+/// means the session's cwd) and optional F5 `shell_pid` (the pane's shell, so
+/// its jobs and exit status are reported; absent means this connection). Reply STATUS_RESULT echoes F0–F3, then:
+/// F4 cwd, F5 branch, F6 staged, F7 unstaged, F8 untracked, F9 ahead, F10
+/// behind, F11 stashes, F12 stale (1 = no snapshot or stale), F13 project_root,
+/// F14 project_kind, F15 jobs, F16 exit_status (empty when none).
+pub fn handle_status(reqid: u64, frame: &Frame, session_id: u64, state: &DaemonState) -> Vec<u8> {
+    // F5 pid targets another session's shell (the status bar's own connection
+    // has no jobs or exit); an unknown pid reports the connection's cwd only.
+    let target = frame
+        .field_str(5)
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|pid| *pid > 0);
+    let status = match target.and_then(|pid| state.session_status_for_pid(pid)) {
+        Some(status) => status,
+        None => match state.session_status(session_id) {
+            Some(mut status) => {
+                if target.is_some() {
+                    status.prompt_jobs = 0;
+                    status.prompt_exit = None;
+                }
+                status
+            }
+            None => return error(reqid, "unknown session"),
+        },
+    };
+    // Validation: a client cwd is validated, not silently replaced. NUL, non-UTF-8 and
+    // over-long values are typed errors, matching VISIT's directory bounds; an
+    // empty or absent field still means the session's own cwd.
+    let cwd = match frame.fields.get(4) {
+        Some(field) if !field.is_empty() => {
+            if field.contains(&0) {
+                return error(reqid, "STATUS cwd contains NUL");
+            }
+            if field.len() > 4096 {
+                return error(reqid, "STATUS cwd too long");
+            }
+            match std::str::from_utf8(field) {
+                Ok(text) => text.to_owned(),
+                Err(_) => return error(reqid, "STATUS cwd must be UTF-8"),
+            }
+        }
+        _ => status.cwd.clone(),
+    };
+    if !cwd.starts_with('/') {
+        return error(reqid, "STATUS cwd must be absolute");
+    }
+    let snapshot = state.prompt.snapshot(std::path::Path::new(&cwd));
+    let git = snapshot.as_ref().and_then(|snapshot| snapshot.git.as_ref());
+    let (branch, staged, unstaged, untracked, ahead, behind, stashes, stale) = match git {
+        Some(git) => (
+            git.branch.as_str(),
+            git.staged,
+            git.unstaged,
+            git.untracked,
+            git.ahead,
+            git.behind,
+            git.stashes,
+            git.stale as u8,
+        ),
+        None => ("", 0, 0, 0, 0, 0, 0, 1),
+    };
+    let project = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.project.as_ref());
+    let root = project
+        .map(|project| project.root.as_os_str().as_bytes().to_vec())
+        .unwrap_or_default();
+    let kind = project
+        .and_then(|project| project.kind.as_deref())
+        .unwrap_or("")
+        .as_bytes()
+        .to_vec();
+    let jobs = status.prompt_jobs.to_string().into_bytes();
+    let exit = status
+        .prompt_exit
+        .map(|exit| exit.to_string().into_bytes())
+        .unwrap_or_default();
+    let fields: Vec<Vec<u8>> = vec![
+        cwd.into_bytes(),
+        branch.as_bytes().to_vec(),
+        staged.to_string().into_bytes(),
+        unstaged.to_string().into_bytes(),
+        untracked.to_string().into_bytes(),
+        ahead.to_string().into_bytes(),
+        behind.to_string().into_bytes(),
+        stashes.to_string().into_bytes(),
+        stale.to_string().into_bytes(),
+        root,
+        kind,
+        jobs,
+        exit,
+    ];
+    let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+    let mut out = Vec::new();
+    reply(&mut out, frame, "STATUS_RESULT", &refs);
     out
 }
 
@@ -187,6 +298,43 @@ mod tests {
         let session = state.register_session(17, "/project".into(), "".into(), "expected".into());
         let ping = frame("PING", &["other", "0", "0", "0", "nonce"]);
         assert_eq!(decode(&dispatch(3, &ping, session, &state)).op, "ERROR");
+    }
+    #[test]
+    fn status_is_flag_gated_reads_session_state_and_schedules_no_git_work() {
+        let state = DaemonState::new(45);
+        state.prompt.start().unwrap();
+        let session = state.register_session(17, "/project".into(), "".into(), "stable".into());
+        // Off by default: STATUS is refused without claiming the lane.
+        let request = frame("STATUS", &["stable", "0", "0", "0"]);
+        let response = decode(&dispatch(request.reqid, &request, session, &state));
+        assert_eq!(response.op, "ERROR");
+        assert!(response.field_str(0).unwrap().contains("disabled"));
+
+        state.enable_status();
+        let queued_before = state.prompt.work_stats().queued;
+        // On: a cold directory (no cached snapshot) reports no git and stale,
+        // and the session's jobs/exit until a PROMPT_CONTEXT has landed.
+        let request = frame("STATUS", &["stable", "0", "0", "0", "/project"]);
+        let response = decode(&dispatch(request.reqid, &request, session, &state));
+        assert_eq!(response.op, "STATUS_RESULT");
+        assert_eq!(response.field_str(4), Some("/project"));
+        assert_eq!(response.field_str(5), Some(""), "no branch when cold");
+        assert_eq!(response.field_str(12), Some("1"), "stale when cold");
+        assert_eq!(response.field_str(15), Some("0"), "no jobs recorded yet");
+        assert_eq!(response.field_str(16), Some(""), "no exit recorded yet");
+        // The measurement: a status-bar poll schedules no git job.
+        assert_eq!(
+            state.prompt.work_stats().queued,
+            queued_before,
+            "STATUS must not schedule a git job"
+        );
+
+        // A relative cwd is refused.
+        let bad = frame("STATUS", &["stable", "0", "0", "0", "relative"]);
+        assert_eq!(
+            decode(&dispatch(bad.reqid, &bad, session, &state)).op,
+            "ERROR"
+        );
     }
     #[test]
     fn retired_operations_are_rejected_without_claiming_a_service_lane() {

@@ -1,0 +1,328 @@
+{
+  "generated_ms": 1728003600000,
+  "since": "1942-08-15",
+  "host_label": "example",
+  "kpis": [
+    {
+      "id": "accept_rate",
+      "label": "Useful accepts",
+      "icon": "sparkles",
+      "unit": "%",
+      "value": 100.0,
+      "previous": null,
+      "good": "up",
+      "series": [
+        null,
+        null,
+        100.0
+      ]
+    },
+    {
+      "id": "keys_saved",
+      "label": "Keys saved",
+      "icon": "keyboard",
+      "unit": "/100 cmds",
+      "value": 100.0,
+      "previous": null,
+      "good": "up",
+      "series": [
+        null,
+        0.0,
+        100.0
+      ]
+    },
+    {
+      "id": "correction_rate",
+      "label": "Corrections",
+      "icon": "undo-2",
+      "unit": "%",
+      "value": 100.0,
+      "previous": null,
+      "good": "down",
+      "series": [
+        null,
+        null,
+        100.0
+      ]
+    },
+    {
+      "id": "prompt_p95",
+      "label": "Context p95",
+      "icon": "gauge",
+      "unit": "ms",
+      "value": 0.0,
+      "previous": null,
+      "good": "down",
+      "series": [
+        null,
+        null,
+        0.0
+      ]
+    },
+    {
+      "id": "git_time",
+      "label": "Git time",
+      "icon": "git-branch",
+      "unit": "s/day",
+      "value": 9223372036854.775,
+      "previous": null,
+      "good": "down",
+      "series": [
+        0.0,
+        0.0,
+        18446744073709.55
+      ]
+    },
+    {
+      "id": "failure_rate",
+      "label": "Failed commands",
+      "icon": "circle-x",
+      "unit": "%",
+      "value": 5.421010862427522e-18,
+      "previous": null,
+      "good": "down",
+      "series": [
+        null,
+        0.0,
+        5.421010862427522e-18
+      ]
+    },
+    {
+      "id": "watch_restarts",
+      "label": "Watch restarts",
+      "icon": "eye",
+      "unit": "/day",
+      "value": 9.223372036854776e+18,
+      "previous": null,
+      "good": "down",
+      "series": [
+        0.0,
+        0.0,
+        1.8446744073709552e+19
+      ]
+    },
+    {
+      "id": "footprint",
+      "label": "Memory",
+      "icon": "memory-stick",
+      "unit": "MB",
+      "value": 1.8014398509481984e+16,
+      "previous": null,
+      "good": "down",
+      "series": [
+        1.8014398509481984e+16,
+        null,
+        1.8014398509481984e+16
+      ]
+    }
+  ],
+  "days": [
+    {
+      "date": "1942-08-15",
+      "commands": 0,
+      "failures": 0,
+      "not_found": 0,
+      "eligible": 0,
+      "shown": 0,
+      "useful": 0,
+      "saved_keys": 0,
+      "corrections": 0,
+      "prompt_p50_us": null,
+      "prompt_p95_us": null,
+      "git_p95_us": null,
+      "git_seconds": 0.0,
+      "watch_restarts": 0,
+      "daemon_restarts": 1,
+      "footprint_kb_max": 18446744073709551615
+    },
+    {
+      "date": "2024-10-03",
+      "commands": 18446744073709551615,
+      "failures": 0,
+      "not_found": 0,
+      "eligible": 0,
+      "shown": 0,
+      "useful": 0,
+      "saved_keys": 0,
+      "corrections": 0,
+      "prompt_p50_us": null,
+      "prompt_p95_us": null,
+      "git_p95_us": null,
+      "git_seconds": 0.0,
+      "watch_restarts": 0,
+      "daemon_restarts": 1,
+      "footprint_kb_max": null
+    },
+    {
+      "date": "2024-10-04",
+      "commands": 18446744073709551615,
+      "failures": 1,
+      "not_found": 1,
+      "eligible": 18446744073709551610,
+      "shown": 18446744073709551615,
+      "useful": 18446744073709551615,
+      "saved_keys": 18446744073709551615,
+      "corrections": 18446744073709551615,
+      "prompt_p50_us": 0,
+      "prompt_p95_us": 0,
+      "git_p95_us": 4,
+      "git_seconds": 18446744073709.55,
+      "watch_restarts": 18446744073709551615,
+      "daemon_restarts": 0,
+      "footprint_kb_max": 18446744073709551615
+    }
+  ],
+  "releases": [
+    {
+      "at_ms": 1728003000000,
+      "build": "b1"
+    }
+  ],
+  "areas": [
+    {
+      "id": "alias-candidates",
+      "title": "Long commands repeated",
+      "icon": "wand-sparkles",
+      "section": "suggestions",
+      "detail": "18446744073709551615 commands of 40+ characters ran 18446744073709551615 times this week.",
+      "action": "Save the most repeated ones as aliases.",
+      "impact_s_week": 2.767011611056433e+21,
+      "trend": null
+    },
+    {
+      "id": "watch-restarts",
+      "title": "Watch stream restarts",
+      "icon": "eye",
+      "section": "resources",
+      "detail": "The file-watch streams restarted 18446744073709551616 times this week.",
+      "action": "Find the churny directories that break the watch streams.",
+      "impact_s_week": 3.6893488147419103e+19,
+      "trend": null
+    },
+    {
+      "id": "slow-git",
+      "title": "Git time in the background",
+      "icon": "git-branch",
+      "section": "git",
+      "detail": "Git jobs took 18446744073710 s this week.",
+      "action": "Reduce the git status scope in the largest worktrees.",
+      "impact_s_week": 1844674407370.955,
+      "trend": null
+    }
+  ],
+  "programs": [
+    {
+      "program": "git",
+      "runs": 18446744073709551615,
+      "failures": 1,
+      "not_found": 0,
+      "total_ms": 18446744073709551615
+    },
+    {
+      "program": "(unknown)",
+      "runs": 3,
+      "failures": 0,
+      "not_found": 1,
+      "total_ms": 300
+    }
+  ],
+  "worktrees": [],
+  "latency": [
+    {
+      "name": "context_prep",
+      "p50_us": 0,
+      "p95_us": 0,
+      "p99_us": 0,
+      "buckets": [
+        18446744073709551615,
+        18446744073709551615,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        10,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "refresh",
+      "p50_us": null,
+      "p95_us": null,
+      "p99_us": null,
+      "buckets": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "git_job",
+      "p50_us": 4,
+      "p95_us": 4,
+      "p99_us": 4,
+      "buckets": [
+        0,
+        0,
+        18446744073709551615,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  ]
+}

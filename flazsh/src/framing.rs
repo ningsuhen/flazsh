@@ -368,6 +368,66 @@ mod tests {
         assert_eq!(received, 1);
     }
 
+    /// Property test: random and mutated frames, delivered in random chunks, never panic and
+    /// never hold more than one frame of storage, whatever the bytes claim. After an error the
+    /// parser holds nothing and parses the next valid frame.
+    #[test]
+    fn random_frames_in_random_chunks_stay_bounded() {
+        const CAP: usize = 8192 + 128;
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut errors = 0;
+        for case in 0..4000usize {
+            let mut bytes = Vec::new();
+            for _ in 0..(next() % 4) {
+                match next() % 4 {
+                    0 => bytes.extend((0..next() % 300).map(|_| next() as u8)),
+                    1 => bytes
+                        .extend_from_slice(format!("{}\t{}\tOP\n", next(), next() % 9).as_bytes()),
+                    2 => {
+                        let field = vec![b'x'; (next() % 9000) as usize];
+                        encode(&mut bytes, next(), "FUZZ", &[&field, b"a\tb\n"]);
+                    }
+                    _ => {
+                        encode(&mut bytes, 1, "PING", &[b"f"]);
+                        let at = (next() as usize) % bytes.len();
+                        bytes[at] ^= next() as u8;
+                    }
+                }
+            }
+            let mut parser = Parser::new(CAP);
+            let mut at = 0;
+            while at < bytes.len() {
+                let end = (at + 1 + (next() as usize) % 700).min(bytes.len());
+                let result = parser.feed(&bytes[at..end], |frame| {
+                    assert!(frame.fields.len() <= 64, "case {case}");
+                });
+                assert!(parser.pending() <= CAP, "case {case}: {}", parser.pending());
+                assert!(parser.buf.capacity() <= CAP, "case {case}");
+                if result.is_err() {
+                    errors += 1;
+                    assert_eq!(parser.pending(), 0, "case {case}");
+                    break;
+                }
+                at = end;
+            }
+            if parser.pending() == 0 {
+                let mut good = 0;
+                parser.feed(b"0\t1\tPING\n", |_| good += 1).unwrap();
+                assert_eq!(good, 1, "case {case}: no recovery");
+            }
+        }
+        assert!(
+            errors > 100,
+            "the mutations must reach the error paths: {errors}"
+        );
+    }
+
     #[test]
     fn roundtrip_single_field() {
         let mut out = Vec::new();
@@ -498,5 +558,111 @@ mod tests {
         p.feed(&input[2 * one + 5..], |f| got.push(f)).unwrap();
         let ids: Vec<u64> = got.iter().map(|f| f.reqid).collect();
         assert_eq!((ids, p.pending()), (vec![1, 2, 3, 4], 0));
+    }
+
+    /// Deterministic xorshift: reproducible failures, no new dependency.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// A frame-shaped input: valid frames mutated, plus hostile headers and field lengths.
+    fn hostile_input(rng: &mut Rng) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..1 + rng.below(6) {
+            match rng.below(5) {
+                0 => {
+                    let n = rng.below(300);
+                    out.extend((0..n).map(|_| rng.next() as u8));
+                }
+                1 => out.extend_from_slice(b"18446744073709551615\t1\tPING\n"),
+                2 => out.extend_from_slice(b"5\t1\tEDIT\n18446744073709551615\tx"),
+                3 => {
+                    let fields: Vec<Vec<u8>> = (0..rng.below(70))
+                        .map(|_| (0..rng.below(40)).map(|_| rng.next() as u8).collect())
+                        .collect();
+                    let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+                    encode(&mut out, rng.next(), "FUZZ", &refs);
+                }
+                _ => {
+                    let at = out.len();
+                    encode(&mut out, 1, "PING", &[b"abc".as_ref()]);
+                    if out.len() > at {
+                        let i = at + rng.below(out.len() - at);
+                        out[i] ^= 1 << rng.below(8);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The daemon decoder never panics on random or hostile bytes, however they are split, and
+    /// never holds more than one frame's worth (`max_frame`) of pending input.
+    #[test]
+    fn random_frames_never_panic_and_memory_stays_bounded() {
+        const MAX: usize = 8192 + 128;
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..4000 {
+            let input = hostile_input(&mut rng);
+            let mut parser = Parser::new(MAX);
+            let mut rest = input.as_slice();
+            while !rest.is_empty() {
+                let take = 1 + rng.below(rest.len().min(512));
+                let (chunk, tail) = rest.split_at(take);
+                rest = tail;
+                let result = parser.feed(chunk, |frame| {
+                    assert!(frame.fields.len() <= 64);
+                });
+                assert!(parser.pending() <= MAX, "pending {}", parser.pending());
+                assert!(
+                    parser.buf.capacity() <= MAX,
+                    "capacity {}",
+                    parser.buf.capacity()
+                );
+                if result.is_err() {
+                    assert_eq!(parser.pending(), 0, "an error clears the buffer");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Valid frames decode the same whether delivered whole or in random fragments.
+    #[test]
+    fn fragmentation_does_not_change_what_decodes() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..500 {
+            let mut bytes = Vec::new();
+            let mut want = Vec::new();
+            for id in 0..1 + rng.below(8) as u64 {
+                let fields: Vec<Vec<u8>> = (0..rng.below(5))
+                    .map(|_| (0..rng.below(60)).map(|_| rng.next() as u8).collect())
+                    .collect();
+                let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+                encode(&mut bytes, id, "OK", &refs);
+                want.push((id, fields));
+            }
+            let mut parser = Parser::new(8192 + 128);
+            let mut got = Vec::new();
+            let mut rest = bytes.as_slice();
+            while !rest.is_empty() {
+                let (chunk, tail) = rest.split_at(1 + rng.below(rest.len().min(40)));
+                rest = tail;
+                parser
+                    .feed(chunk, |f| got.push((f.reqid, f.fields)))
+                    .unwrap();
+            }
+            assert_eq!(got, want);
+            assert_eq!(parser.pending(), 0);
+        }
     }
 }

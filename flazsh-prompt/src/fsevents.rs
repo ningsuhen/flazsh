@@ -42,11 +42,12 @@ extern "C" {
 
 /// The serial queue every stream delivers on. Outlive every `Stream`.
 pub struct Queue(NonNull<c_void>);
-// Dispatch queues are thread-safe objects.
+// SAFETY: Dispatch queues are thread-safe objects.
 unsafe impl Send for Queue {}
 impl Queue {
     pub fn new() -> std::io::Result<Self> {
         // A null attribute makes a serial queue.
+        // SAFETY: The label is a NUL-terminated C literal and a null attribute is the documented serial-queue request; the result is null-checked below.
         let queue = unsafe { dispatch_queue_create(c"flazsh-fsevents".as_ptr(), std::ptr::null()) };
         NonNull::new(queue)
             .map(Self)
@@ -55,6 +56,7 @@ impl Queue {
 }
 impl Drop for Queue {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is the non-null queue from `dispatch_queue_create`, owned by this `Queue`, and is released exactly once here.
         unsafe { dispatch_release(self.0.as_ptr()) }
     }
 }
@@ -69,7 +71,7 @@ pub struct Stream {
     started: bool,
     exclusions: Vec<PathBuf>,
 }
-// Owned and dropped by the single watch worker; FSEvents serializes callbacks
+// SAFETY: Owned and dropped by the single watch worker; FSEvents serializes callbacks
 // on the queue and owns the callback context.
 unsafe impl Send for Stream {}
 
@@ -97,6 +99,7 @@ impl Stream {
             release: Some(release),
             copyDescription: None,
         };
+        // SAFETY: `context` and `roots` outlive the call; `callback` matches the FSEvents signature; `info` is a leaked `Box<Context>` whose release callback frees it. No UseCFTypes flag, so paths arrive as C strings.
         let raw = unsafe {
             fs::FSEventStreamCreate(
                 None,
@@ -110,6 +113,7 @@ impl Stream {
             )
         };
         if raw.is_null() {
+            // SAFETY: `info` came from `Box::into_raw` above and, since creation failed, FSEvents never took ownership, so reclaiming the box is the sole free.
             drop(unsafe { Box::from_raw(info) });
             return None;
         }
@@ -119,6 +123,7 @@ impl Stream {
             started: false,
             exclusions,
         };
+        // SAFETY: `raw` is the non-null stream just created and `queue.0` a live dispatch queue (`Queue` outlives every `Stream`); `excluded` stays alive across the call.
         unsafe {
             FSEventStreamSetDispatchQueue(raw, queue.0.as_ptr());
             if !stream.exclusions.is_empty()
@@ -136,6 +141,7 @@ impl Stream {
 }
 impl Drop for Stream {
     fn drop(&mut self) {
+        // SAFETY: `self.raw` is the live stream owned by this `Stream`; Stop/Invalidate/Release run once, in the required order, and the pointer is not used afterward.
         unsafe {
             if self.started {
                 fs::FSEventStreamStop(self.raw);
@@ -147,6 +153,7 @@ impl Drop for Stream {
 }
 
 unsafe extern "C-unwind" fn release(info: *const c_void) {
+    // SAFETY: FSEvents calls the release callback once with the `info` pointer we leaked via `Box::into_raw` in `start`, so we reclaim ownership exactly once.
     drop(unsafe { Box::from_raw(info.cast_mut().cast::<Context>()) });
 }
 
@@ -158,9 +165,12 @@ unsafe extern "C-unwind" fn callback(
     flags: NonNull<fs::FSEventStreamEventFlags>,
     _: NonNull<fs::FSEventStreamEventId>,
 ) {
+    // SAFETY: FSEvents passes back our `info` pointer, a `Context` kept alive until the release callback runs after Invalidate.
     let context = unsafe { &*info.cast::<Context>() };
+    // SAFETY: Without UseCFTypes, `paths` is an array of `count` C string pointers and `flags` an array of `count` flags, both valid for the duration of the callback.
     let paths =
         unsafe { std::slice::from_raw_parts(paths.as_ptr().cast::<*const c_char>(), count) };
+    // SAFETY: `flags` is an array of `count` event flags valid for the duration of the callback.
     let flags = unsafe { std::slice::from_raw_parts(flags.as_ptr(), count) };
     let mut batch = Batch {
         events: count,
@@ -168,6 +178,7 @@ unsafe extern "C-unwind" fn callback(
         rescans: Vec::new(),
     };
     for (&path, &flag) in paths.iter().zip(flags) {
+        // SAFETY: Each entry is a NUL-terminated C string supplied by FSEvents, valid for the duration of the callback; it is copied into a `PathBuf` immediately.
         let path = PathBuf::from(OsStr::from_bytes(
             unsafe { CStr::from_ptr(path) }.to_bytes(),
         ));

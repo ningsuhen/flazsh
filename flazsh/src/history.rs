@@ -26,6 +26,8 @@ pub fn handles(operation: &str) -> bool {
             | "SEARCH_PREVIOUS"
             | "CANCEL"
             | "JUMP"
+            | "COMPLETION"
+            | "RECENT"
             | "VISIT"
             | "CONTEXT"
             | "GAP"
@@ -74,6 +76,9 @@ fn stats(frame: &Frame, state: &DaemonState) -> Vec<u8> {
             .into_iter()
             .map(|(name, value)| format!("{name}={value}").into_bytes()),
     );
+    if let Some(boot_ms) = crate::metrics::boot_ms() {
+        fields.push(format!("boot_ms={boot_ms}").into_bytes());
+    }
     fields.extend(
         state
             .prompt
@@ -238,7 +243,7 @@ impl Chunks {
                 .and_then(|v| v.checked_add(frame.fields[0].len() + 40))
                 .is_none_or(|v| v > 65536)
         {
-            return Err("history chunk exceeds64KiB admission bound");
+            return Err("history chunk exceeds the 64 KiB admission bound");
         }
         if offset == 0 {
             if self.partial.is_some() {
@@ -467,6 +472,24 @@ fn parse(frame: &Frame, session_id: u64) -> Option<Request> {
             query: bytes(4)?,
             now: number(frame, 5)?,
         },
+        "COMPLETION" => {
+            if frame.fields.len() != 6 {
+                return None;
+            }
+            Request::Completion {
+                prefix: bytes(4)?,
+                limit: number(frame, 5)?,
+            }
+        }
+        "RECENT" => {
+            if frame.fields.len() != 6 {
+                return None;
+            }
+            Request::Recent {
+                prefix: bytes(4)?,
+                limit: number(frame, 5)?,
+            }
+        }
         _ => return None,
     })
 }
@@ -613,7 +636,7 @@ fn serialize(frame: &Frame, response: Response) -> Vec<u8> {
             extra.extend([
                 frame.fields[2].clone(),
                 suffix,
-                Vec::new(),
+                crate::highlight_spans(prefix),
                 Vec::new(),
                 id.to_string().into_bytes(),
                 catalog.to_string().into_bytes(),
@@ -636,6 +659,11 @@ fn serialize(frame: &Frame, response: Response) -> Vec<u8> {
             extra.push(token.to_string().into_bytes());
             extra.extend(page.commands.into_iter().map(|text| text.to_vec()));
             "SEARCH_RESULT"
+        }
+        Response::Completion(commands) => {
+            extra.push(commands.len().to_string().into_bytes());
+            extra.extend(commands.into_iter().map(|text| text.to_vec()));
+            "COMPLETION_RESULT"
         }
         Response::Jump(directory) => {
             extra.push(directory.unwrap_or_default());

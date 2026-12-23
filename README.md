@@ -5,8 +5,10 @@ contextual suggestions, searches history and records commands durably. A small
 zsh module talks to the daemon over a Unix socket, so the shell starts no extra
 process and adds no IPC hop per prompt.
 
-Prompt display is synchronous: one cached response before editing starts,
-bounded by a 50 ms fallback. Late responses never repaint the prompt. Git and
+Prompt display is synchronous: one response before editing starts, served from
+cache except in a directory with no Git state yet, where the daemon holds it
+briefly for the first Git job. The shell waits at most 50 ms, then prints a plain
+fallback; a late reply repaints once, only while the line is still empty. Git and
 cache work prepare the next prompt in the background. Suggestions are
 asynchronous, and a superseded editor request cancels its queued work so a
 stale result never appears.
@@ -41,9 +43,7 @@ sudo apt install flazsh
 
 ### From source
 
-Use Rust 1.97.1. `rust-toolchain.toml` names the Apple Silicon channel, so on
-other hosts run `rustup toolchain install 1.97.1` and set
-`RUSTUP_TOOLCHAIN=1.97.1`.
+Use Rust 1.97.1; `rust-toolchain.toml` pins it, so rustup picks it up.
 
 ```sh
 git clone https://github.com/ningsuhen/flazsh
@@ -72,14 +72,19 @@ cargo test --workspace
 | `flazsh-build/` | configuration compiler with immutable generations and explicit dependency checks |
 | `flazsh-env/` | typed directory environment cache with a bounded export worker |
 | `flazsh-prompt/` | prompt renderer, background workers and shared cache |
+| `flazsh-hints/` | failure hints: what went wrong and the fix, after a command fails |
+| `flazsh-highlight/` | zsh-aware syntax highlighting, behind `FLAZSH_HIGHLIGHT` |
+| `flazsh-metrics/` | daemon metric snapshots over time and the dashboard model |
 | `flazsh-history/` | durable SQLite storage, search and feedback accounting |
 | `flazsh-service/` | bounded history service that runs heavy work on native workers |
+| `flazsh-cutover/` | `prepare`: stages a reviewable switch of an existing zsh setup to flazsh |
+| `flazsh-retire/` | reversible removal of the plugins flazsh replaces, and a one-time history import |
 | `tests/` | integration tests: the native module, the daemon and interactive keyboard checks |
 
 ## Protocol
 
-ASCII byte-length framing over a Unix stream socket at `$TMPDIR/flazsh-$UID.sock`
-(mode 0600, listen backlog at least 1024). The header is `<LEN>\t<REQID>\t<OP>\n`,
+ASCII byte-length framing over a Unix stream socket at `$FLAZSH_SOCKET`, else
+`$TMPDIR/flazsh-$UID.sock` (mode 0600, listen backlog at least 1024). The header is `<LEN>\t<REQID>\t<OP>\n`,
 and the payload is length-delimited fields `<flen>\t<bytes>`. Each shell keeps
 one persistent connection. See `flazsh/src/framing.rs` and `flazsh/src/protocol.rs`.
 

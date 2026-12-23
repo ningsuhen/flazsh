@@ -36,6 +36,7 @@ fn second_daemon_with_another_tmpdir_is_refused_with_holder_pid() {
     let lock = root.join("daemon.lock");
 
     let mut first = daemon(&a, &lock);
+    // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
     wait_for(&a.join(format!("flazsh-{uid}.sock")));
 

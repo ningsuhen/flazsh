@@ -15,10 +15,16 @@ libc = "0.2"
 git2 = { version = "0.21", default-features = false }
 unicode-width = "0.2"
 tokio = { version = "1", features = ["sync"] }
+flazsh-metrics = { path = "../flazsh-metrics", version = "0.2.2" }
 notify = "8"
 tracing.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 # Own FSEvents streams (watch.rs); the same crates and features notify pulls in.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFDate", "CFString"] }
 objc2-core-services = { version = "0.3.2", default-features = false, features = ["std", "FSEvents"] }
+
+[lints]
+workspace = true

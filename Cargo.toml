@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["flazsh", "flazsh-ctl", "flazsh-harness", "flazsh-prompt", "flazsh-history", "flazsh-service", "flazsh-build", "flazsh-env", "flazsh-client-core", "flazsh-retire", "flazsh-cutover"]
+members = ["flazsh", "flazsh-ctl", "flazsh-harness", "flazsh-prompt", "flazsh-history", "flazsh-hints", "flazsh-service", "flazsh-build", "flazsh-env", "flazsh-client-core", "flazsh-retire", "flazsh-cutover", "flazsh-metrics", "flazsh-highlight"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.2"
 edition = "2021"
 license = "MIT"
 authors = ["Ning Waikhom"]
@@ -29,3 +29,6 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind" # background lane relies on catch_unwind
 strip = true
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"

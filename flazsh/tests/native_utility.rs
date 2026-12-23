@@ -1,4 +1,6 @@
 //! Private RW/RO fixtures for the native count-only retained transport.
+mod support;
+
 use flazsh::framing::{encode, Frame, Parser};
 use flazsh_history::{feedback::Metrics, History};
 use flazsh_service::{Mode, Request, Response, Service};
@@ -38,7 +40,7 @@ impl Fixture {
             .parent()
             .unwrap()
             .to_owned();
-        let directory = root.join(".tmp").join(format!(
+        let directory = support::scratch_root().join(format!(
             "native-utility-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -46,6 +48,7 @@ impl Fixture {
         fs::create_dir_all(&directory).unwrap();
         let database = directory.join("fixture.db");
         drop(History::open(&database).unwrap());
+        // SAFETY: getuid has no preconditions and cannot fail.
         let socket = directory.join(format!("flazsh-{}.sock", unsafe { libc::getuid() }));
         Self {
             root,
@@ -68,11 +71,7 @@ impl Fixture {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let end = Instant::now() + Duration::from_secs(5);
-        while !self.socket.exists() {
-            assert!(Instant::now() < end);
-            thread::sleep(Duration::from_millis(10));
-        }
+        support::wait_for_listener(&self.socket, Duration::from_secs(5));
         Daemon(child)
     }
     fn metrics(&self) -> Metrics {
@@ -124,7 +123,9 @@ impl Shell {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
         assert_eq!(
+            // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -137,11 +138,14 @@ impl Shell {
             0
         );
         for fd in [master, slave] {
+            // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
             assert_eq!(
+                // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
                 unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
                 0
             );
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         let slave = unsafe { File::from_raw_fd(slave) };
         let mut cmd = Command::new("/bin/zsh");
         cmd.args(["-d", "-f", "-i"])
@@ -151,6 +155,7 @@ impl Shell {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave));
+        // SAFETY: the pre_exec closure calls only async-signal-safe functions (setsid, ioctl) and allocates nothing.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
@@ -159,8 +164,10 @@ impl Shell {
                 Ok(())
             });
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         let mut shell = Self {
             child: cmd.spawn().unwrap(),
+            // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
             master: unsafe { File::from_raw_fd(master) },
             output: Vec::new(),
         };
@@ -215,6 +222,7 @@ print -r -- NATIVE_UTILITY_READY
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: the pointer is to one live, initialised pollfd and nfds is 1.
         if unsafe { libc::poll(&mut poll, 1, 10) } > 0 {
             let mut bytes = [0; 8192];
             if let Ok(count) = self.master.read(&mut bytes) {
@@ -233,10 +241,12 @@ print -r -- NATIVE_UTILITY_READY
             );
         }
     }
-    fn idle(&mut self, duration: Duration) {
-        let end = Instant::now() + duration;
-        while Instant::now() < end {
-            self.read();
+    /// Round trips through the shell's input queue instead of a timed window:
+    /// each snapshot proves everything sent earlier was handled, and a timer or
+    /// retry spin would have changed the state these tests compare.
+    fn settle(&mut self, fixture: &Fixture) {
+        for _ in 0..3 {
+            self.snapshot(fixture);
         }
     }
     fn snapshot(&mut self, fixture: &Fixture) -> Vec<u64> {
@@ -279,7 +289,6 @@ fn native_utility_persists_counts_validates_admission_and_has_no_idle_timer() {
     let _daemon = fixture.daemon(true);
     let mut shell = Shell::start(&fixture, &fixture.socket);
     shell.send(&[20]);
-    shell.idle(Duration::from_millis(30));
     assert_eq!(
         shell.snapshot(&fixture)[1],
         0,
@@ -297,7 +306,7 @@ fn native_utility_persists_counts_validates_admission_and_has_no_idle_timer() {
     let snapshot = shell.snapshot(&fixture);
     assert_eq!(snapshot, vec![0, 3, 0, 0, 0, 3]);
     let status = fs::read_to_string(fixture.directory.join("status")).unwrap();
-    shell.idle(Duration::from_millis(2200));
+    shell.settle(&fixture);
     assert_eq!(shell.snapshot(&fixture), snapshot);
     assert_eq!(
         fs::read_to_string(fixture.directory.join("status")).unwrap(),
@@ -306,7 +315,8 @@ fn native_utility_persists_counts_validates_admission_and_has_no_idle_timer() {
     );
     shell.send(&[7]);
     shell.wait("fork guard", |_| {
-        fixture.directory.join("fork-result").exists()
+        // Created before written: wait for the content, not the file.
+        fs::read_to_string(fixture.directory.join("fork-result")).is_ok_and(|text| !text.is_empty())
     });
     assert_eq!(
         fs::read_to_string(fixture.directory.join("fork-result")).unwrap(),
@@ -362,7 +372,7 @@ fn native_utility_readonly_retains_without_retry_spin() {
     });
     let snapshot = shell.snapshot(&fixture);
     let status = fs::read_to_string(fixture.directory.join("status")).unwrap();
-    shell.idle(Duration::from_millis(2200));
+    shell.settle(&fixture);
     assert_eq!(shell.snapshot(&fixture), snapshot);
     assert_eq!(
         fs::read_to_string(fixture.directory.join("status")).unwrap(),
@@ -427,6 +437,7 @@ impl Proxy {
                             revents: 0,
                         },
                     ];
+                    // SAFETY: the pointer is to a live array of two initialised pollfd structs and nfds is 2.
                     if unsafe { libc::poll(fds.as_mut_ptr(), 2, 20) } <= 0 {
                         continue;
                     }

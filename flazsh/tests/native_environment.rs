@@ -1,4 +1,6 @@
 //! Explicit native ENV tests: private provider/config/database and controlling PTY.
+mod support;
+
 use flazsh_history::History;
 use std::{
     fs::{self, File},
@@ -29,15 +31,7 @@ impl Fixture {
             .parent()
             .unwrap()
             .to_owned();
-        // The daemon socket lives in $TMPDIR and unix socket paths are capped at
-        // 104 bytes on macOS; deep worktrees would otherwise never bind it.
-        let mut base = root.join(".tmp");
-        let longest = base
-            .join("native-env-4294967295-99")
-            .join("flazsh-4294967295.sock");
-        if longest.as_os_str().len() > 100 {
-            base = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".tmp");
-        }
+        let base = support::scratch_root();
         let directory = base.join(format!(
             "native-env-{}-{}",
             std::process::id(),
@@ -47,7 +41,11 @@ impl Fixture {
         fs::create_dir_all(directory.join("config")).unwrap();
         fs::create_dir_all(directory.join("data")).unwrap();
         drop(History::open(directory.join("fixture.db")).unwrap());
+        // SAFETY: getuid has no preconditions and cannot fail.
         let socket = directory.join(format!("flazsh-{}.sock", unsafe { libc::getuid() }));
+        // `@GATE@` blocks the provider until the test opens the gate: slow
+        // exports without a fixed delay, so no machine load can reorder a test.
+        let body = body.replace("@GATE@", &format!("'{}'", directory.join("gate").display()));
         let provider = flazsh_env::fixture_executable(
             &base.join("fixture-bin"),
             &format!("#!/bin/sh\n{body}\n"),
@@ -59,6 +57,14 @@ impl Fixture {
             socket,
             provider,
         }
+    }
+    /// Lets every provider run through, now and later.
+    fn open_gate(&self) {
+        fs::write(self.directory.join("gate-all"), "").unwrap();
+    }
+    /// Lets only the `n`th provider run through (1-based, in start order).
+    fn release(&self, n: usize) {
+        fs::write(self.directory.join(format!("gate-{n}")), "").unwrap();
     }
     fn daemon(&self) -> Daemon {
         self.daemon_with(self.provider.as_os_str())
@@ -74,11 +80,7 @@ impl Fixture {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let end = Instant::now() + Duration::from_secs(5);
-        while !self.socket.exists() {
-            assert!(Instant::now() < end);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        support::wait_for_listener(&self.socket, Duration::from_secs(5));
         Daemon(child)
     }
 }
@@ -119,7 +121,9 @@ impl Shell {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
         assert_eq!(
+            // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -132,11 +136,14 @@ impl Shell {
             0
         );
         for fd in [master, slave] {
+            // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
             assert_eq!(
+                // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
                 unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
                 0
             );
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         let slave = unsafe { File::from_raw_fd(slave) };
         let mut cmd = Command::new("/bin/zsh");
         cmd.args(["-d", "-f", "-i"])
@@ -152,6 +159,7 @@ impl Shell {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave));
+        // SAFETY: the pre_exec closure calls only async-signal-safe functions (setsid, ioctl) and allocates nothing.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
@@ -160,8 +168,10 @@ impl Shell {
                 Ok(())
             });
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         let mut shell = Self {
             child: cmd.spawn().unwrap(),
+            // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
             master: unsafe { File::from_raw_fd(master) },
             output: Vec::new(),
         };
@@ -176,7 +186,9 @@ zmodload flazsh || exit 80
 FLAZSH_ENV_ENABLED={}
 source {}
 typeset -g _ENV_FIXTURE=$PWD
-_env_snapshot() {{ print -r -- "${{_FLAZSH_ENV_STATUS:-unset}} ${{_FLAZSH_ENV_HELD:-0}} ${{BUFFER}}" >| "$_ENV_FIXTURE/snapshot"; print -r -- "$_FLAZSH_ENV_ERROR" >| "$_ENV_FIXTURE/diagnostics"; print -r -- "${{SAFE-}} ${{ZZ_LOCKED-}}" >| "$_ENV_FIXTURE/parameters"; }}
+zmodload -F zsh/files b:zf_mv
+_env_put() {{ print -r -- "$2" >| "$_ENV_FIXTURE/$1.new"; zf_mv -f "$_ENV_FIXTURE/$1.new" "$_ENV_FIXTURE/$1"; }}
+_env_snapshot() {{ _env_put diagnostics "$_FLAZSH_ENV_ERROR"; _env_put parameters "${{SAFE-}} ${{ZZ_LOCKED-}}"; _env_put snapshot "${{_FLAZSH_ENV_STATUS:-unset}} ${{_FLAZSH_ENV_HELD:-0}} ${{BUFFER}}"; }}
 _env_refresh() {{ _flazsh_env_precmd }}
 _env_mutate() {{ export INPUT=changed; }}
 _env_epoch() {{ (( ++_FLAZSH_ENV_EPOCH )); }}
@@ -212,6 +224,7 @@ print -r -- NATIVE_ENV_READY
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: the pointer is to one live, initialised pollfd and nfds is 1.
         if unsafe { libc::poll(&mut poll, 1, 10) } > 0 {
             let mut bytes = [0; 8192];
             if let Ok(count) = self.master.read(&mut bytes) {
@@ -230,18 +243,39 @@ print -r -- NATIVE_ENV_READY
             );
         }
     }
-    fn idle(&mut self, duration: Duration) {
-        let end = Instant::now() + duration;
-        while Instant::now() < end {
-            self.read();
-        }
+    /// In-order round trip with the shell: input sent earlier has been handled
+    /// once the snapshot widget answers, so a negative check needs no timer.
+    fn sync(&mut self, fixture: &Fixture) {
+        self.snapshot(fixture);
     }
     fn snapshot(&mut self, fixture: &Fixture) -> String {
         let path = fixture.directory.join("snapshot");
         let _ = fs::remove_file(&path);
         self.send(&[24, 2]);
-        self.wait("snapshot", |_| path.exists());
+        // Input that lands while Enter is still held only cancels the hold, so
+        // ask again (an idempotent query) until the widget answers.
+        let mut asked = Instant::now();
+        self.wait("snapshot", |s| {
+            if !path.exists() && asked.elapsed() > Duration::from_millis(250) {
+                s.send(&[24, 2]);
+                asked = Instant::now();
+            }
+            path.exists()
+        });
         fs::read_to_string(path).unwrap()
+    }
+    /// The line a command wrote to `file`: a redirect creates the file before it holds anything.
+    fn line(&mut self, fixture: &Fixture, label: &str, file: &str) -> String {
+        let path = fixture.directory.join(file);
+        let mut text = String::new();
+        self.wait(label, |_| match fs::read_to_string(&path) {
+            Ok(read) => {
+                text = read;
+                text.ends_with('\n')
+            }
+            Err(_) => false,
+        });
+        text
     }
     fn applied(&mut self, fixture: &Fixture) {
         self.wait("environment applied", |s| {
@@ -250,12 +284,25 @@ print -r -- NATIVE_ENV_READY
     }
 }
 
+const GATED_FRESH: &str = concat!(
+    "c=$(cat @GATE@-count 2>/dev/null || echo 0); c=$((c+1)); echo $c > @GATE@-count; n=0; while [ ! -e @GATE@-all ] && [ ! -e @GATE@-$c ] && [ $n -lt 600 ]; do n=$((n+1)); /bin/sleep 0.03; done; ",
+    "printf '{\"SAFE\":\"fresh\"}'"
+);
+const GATED_WRONG: &str = concat!(
+    "c=$(cat @GATE@-count 2>/dev/null || echo 0); c=$((c+1)); echo $c > @GATE@-count; n=0; while [ ! -e @GATE@-all ] && [ ! -e @GATE@-$c ] && [ $n -lt 600 ]; do n=$((n+1)); /bin/sleep 0.03; done; ",
+    "printf '{\"SAFE\":\"wrong-old-context\"}'"
+);
+const GATED_PWD: &str = concat!(
+    "c=$(cat @GATE@-count 2>/dev/null || echo 0); c=$((c+1)); echo $c > @GATE@-count; n=0; while [ ! -e @GATE@-all ] && [ ! -e @GATE@-$c ] && [ $n -lt 600 ]; do n=$((n+1)); /bin/sleep 0.03; done; ",
+    "printf '{\"SAFE\":\"%s\"}' \"$PWD\""
+);
+
 #[test]
 #[ignore = "requires built native zsh module"]
 fn native_environment_chunks_literals_unset_path_and_idle() {
     let fixture = Fixture::new(
         r#"printf x >> calls
-printf '{"SAFE":"literal $(touch PWNED) `touch PWNED` quote\\\" newline\\n","DROP":null,"PATH":"/bin:/usr/bin","LARGE":"'
+printf '%s' '{"SAFE":"literal $(touch PWNED) `touch PWNED` quote\" newline\n","DROP":null,"PATH":"/bin:/usr/bin","LARGE":"'
 /usr/bin/head -c 12000 /dev/zero | /usr/bin/tr '\000' x
 printf '"}'"#,
     );
@@ -266,11 +313,8 @@ printf '"}'"#,
     );
     shell.applied(&fixture);
     shell.send(b"print -r -- \"$SAFE\" > literal; print -r -- \"${#LARGE} ${+DROP} $PATH $path\" > result\r");
-    shell.wait("literal output", |_| {
-        fixture.directory.join("result").exists()
-    });
     assert_eq!(
-        fs::read_to_string(fixture.directory.join("result")).unwrap(),
+        shell.line(&fixture, "literal output", "result"),
         "12000 0 /bin:/usr/bin /bin /usr/bin\n"
     );
     assert!(fs::read_to_string(fixture.directory.join("literal"))
@@ -279,7 +323,7 @@ printf '"}'"#,
     assert!(!fixture.directory.join("PWNED").exists());
     shell.applied(&fixture);
     let calls = fs::read(fixture.directory.join("calls")).unwrap();
-    shell.idle(Duration::from_millis(400));
+    shell.sync(&fixture);
     assert_eq!(
         calls,
         fs::read(fixture.directory.join("calls")).unwrap(),
@@ -302,64 +346,53 @@ fn native_environment_preflight_is_all_or_nothing() {
     );
     // A test-only inspection widget bypasses no execution barrier.
     shell.send(b"print -r -- \"$SAFE $ZZ_LOCKED\" > should-not-execute\r");
-    shell.idle(Duration::from_millis(150));
+    shell.sync(&fixture);
     assert!(!fixture.directory.join("should-not-execute").exists());
     assert!(shell.snapshot(&fixture).starts_with("failed 0 "));
     shell.send(&[3]);
-    shell.idle(Duration::from_millis(50));
     assert!(shell.snapshot(&fixture).contains(" 0 "));
 }
 
 #[test]
 #[ignore = "requires built native zsh module"]
 fn native_environment_enter_waits_and_cancel_never_executes() {
-    let fixture = Fixture::new("/bin/sleep 0.35; printf '{\"SAFE\":\"fresh\"}'");
+    let fixture = Fixture::new(GATED_FRESH);
     let _daemon = fixture.daemon();
     let mut shell = Shell::start(&fixture, "");
-    let started = Instant::now();
     shell.send(b"print -r -- \"$SAFE\" > executed\r");
-    shell.idle(Duration::from_millis(80));
+    // The export is gated shut: the held Enter cannot have executed yet.
     assert!(!fixture.directory.join("executed").exists());
-    shell.wait("held physical Enter resumed", |_| {
-        fixture.directory.join("executed").exists()
-    });
-    let waited = started.elapsed();
-    assert!(waited >= Duration::from_millis(250) && waited < Duration::from_secs(3));
-    eprintln!(
-        "native ENV physical Enter barrier: {} ms (350 ms fixture export)",
-        waited.as_millis()
-    );
+    fixture.release(1);
     assert_eq!(
-        fs::read_to_string(fixture.directory.join("executed")).unwrap(),
+        shell.line(&fixture, "held physical Enter resumed", "executed"),
         "fresh\n"
     );
     shell.send(b"print -r -- nope > cancelled\r");
     shell.send(&[3]);
-    shell.idle(Duration::from_millis(600));
+    // Provider 2 (the precmd refresh) was gated while Enter was held and cancelled.
+    fixture.release(2);
+    shell.sync(&fixture);
+    shell.sync(&fixture);
     assert!(!fixture.directory.join("cancelled").exists());
 }
 
 #[test]
 #[ignore = "requires built native zsh module"]
 fn native_environment_new_input_cancels_without_consuming_or_replaying_it() {
-    let fixture = Fixture::new("/bin/sleep 0.35; printf '{\"SAFE\":\"fresh\"}'");
+    let fixture = Fixture::new(GATED_FRESH);
     let _daemon = fixture.daemon();
     let mut shell = Shell::start(&fixture, "");
     shell.send(b"print -r -- nope > must-not-execute\r");
-    shell.idle(Duration::from_millis(60));
-    let cancelled = Instant::now();
     shell.send(b"x");
-    shell.idle(Duration::from_millis(70));
     let snapshot = shell.snapshot(&fixture);
     assert!(
         snapshot.contains(" 0 print -r -- nope > must-not-executex"),
         "{snapshot}"
     );
-    eprintln!(
-        "native ENV new-input cancellation observed within {} ms",
-        cancelled.elapsed().as_millis()
-    );
-    shell.idle(Duration::from_millis(450));
+    // Release the slow export: its result must find the intent already cancelled.
+    fixture.open_gate();
+    shell.sync(&fixture);
+    shell.sync(&fixture);
     assert!(!fixture.directory.join("must-not-execute").exists());
     assert!(!fixture.directory.join("must-not-executex").exists());
     shell.send(&[3]);
@@ -368,11 +401,13 @@ fn native_environment_new_input_cancels_without_consuming_or_replaying_it() {
 #[test]
 #[ignore = "requires built native zsh module"]
 fn native_environment_epoch_and_directory_changes_discard_old_results() {
-    let fixture = Fixture::new("/bin/sleep 0.2; printf '{\"SAFE\":\"%s\"}' \"$PWD\"");
+    let fixture = Fixture::new(GATED_PWD);
     fs::create_dir(fixture.directory.join("child")).unwrap();
     let _daemon = fixture.daemon();
     let mut shell = Shell::start(&fixture, "");
     shell.send(&[7]);
+    // The in-flight export finishes after the epoch bump, so its result is stale.
+    fixture.open_gate();
     shell.wait("epoch invalidation", |s| {
         s.snapshot(&fixture).starts_with("stale ")
     });
@@ -414,15 +449,16 @@ fn native_environment_rejects_special_names_and_oversized_snapshot() {
 #[test]
 #[ignore = "requires built native zsh module"]
 fn native_environment_stale_inherited_state_is_not_applied() {
-    let fixture = Fixture::new("/bin/sleep 0.35; printf '{\"SAFE\":\"wrong-old-context\"}'");
+    let fixture = Fixture::new(GATED_WRONG);
     let _daemon = fixture.daemon();
     let mut shell = Shell::start(&fixture, "export INPUT=initial");
     shell.send(&[24, 13]);
+    fixture.open_gate();
     shell.wait("stale inherited environment", |s| {
         s.snapshot(&fixture).starts_with("stale ")
     });
     shell.send(b"print -r -- \"$SAFE\" > stale-executed\r");
-    shell.idle(Duration::from_millis(50));
+    shell.sync(&fixture);
     assert!(!fixture.directory.join("stale-executed").exists());
     shell.send(&[3]);
 }
@@ -465,13 +501,82 @@ fn native_environment_real_direnv_private_approval() {
     shell.send(&[24, 18]);
     shell.applied(&fixture);
     shell.send(b"print -r -- \"$REAL_APPROVED\" > approved\r");
-    shell.wait("approved execution", |_| {
-        fixture.directory.join("approved").exists()
-    });
     assert_eq!(
-        fs::read_to_string(fixture.directory.join("approved")).unwrap(),
+        shell.line(&fixture, "approved execution", "approved"),
         "approved\n"
     );
+}
+
+/// Records what strict mode let through: the directory after each cd, and direnv's arguments.
+const STRICT_PROBES: &str = "_probe_cwd() { print -r -- $PWD >| $_ENV_FIXTURE/cwd }; chpwd_functions+=(_probe_cwd); direnv() { print -r -- \"$*\" >| $_ENV_FIXTURE/direnv-ran }";
+
+fn strict_holds(fixture: &Fixture, shell: &mut Shell, command: &str, marker: &str) {
+    shell.send(format!("{command}\r").as_bytes());
+    shell.sync(fixture);
+    shell.sync(fixture);
+    assert!(!fixture.directory.join(marker).exists(), "ran: {command}");
+    shell.send(&[3]);
+    // Bytes sent along with Ctrl-C can be lost to the interrupt (`cd` arriving as `d`),
+    // so type on only once the line is empty.
+    shell.wait("line interrupted", |s| {
+        s.snapshot(fixture).ends_with(" 0 \n")
+    });
+}
+
+#[test]
+#[ignore = "requires built native zsh module"]
+fn native_environment_strict_failure_names_the_cause_and_lets_cd_and_direnv_run() {
+    let fixture = Fixture::new("echo 'direnv: error .envrc is blocked' >&2; exit 3");
+    fs::create_dir_all(fixture.directory.join("child")).unwrap();
+    let _daemon = fixture.daemon();
+    let mut shell = Shell::start(&fixture, STRICT_PROBES);
+    shell.wait("export failed", |s| {
+        s.snapshot(&fixture).starts_with("failed ")
+    });
+    let said = fs::read_to_string(fixture.directory.join("diagnostics")).unwrap();
+    assert!(said.contains("direnv export failed"), "{said}");
+    assert!(
+        said.contains("direnv allow") && said.contains("cd away"),
+        "{said}"
+    );
+    strict_holds(&fixture, &mut shell, "print -r -- x > held", "held");
+    // Nothing rides along with the way out.
+    strict_holds(
+        &fixture,
+        &mut shell,
+        "cd child; print -r -- x > rode",
+        "rode",
+    );
+    strict_holds(
+        &fixture,
+        &mut shell,
+        "direnv allow $(print -r -- x > rode)",
+        "rode",
+    );
+    assert!(!fixture.directory.join("cwd").exists());
+    shell.send(b"direnv allow .\r");
+    assert_eq!(
+        shell.line(&fixture, "direnv ran", "direnv-ran"),
+        "allow .\n"
+    );
+    shell.send(b"cd child\r");
+    assert!(shell.line(&fixture, "cd ran", "cwd").ends_with("/child\n"));
+}
+
+#[test]
+#[ignore = "requires built native zsh module"]
+fn native_environment_strict_says_the_daemon_is_down_and_lets_cd_run() {
+    let fixture = Fixture::new("printf '{}'");
+    fs::create_dir_all(fixture.directory.join("child")).unwrap();
+    let mut shell = Shell::start(&fixture, STRICT_PROBES);
+    strict_holds(&fixture, &mut shell, "print -r -- x > held", "held");
+    let screen = String::from_utf8_lossy(&shell.output).into_owned();
+    assert!(
+        screen.contains("daemon not running; commands are held"),
+        "{screen}"
+    );
+    shell.send(b"cd child\r");
+    shell.wait("cd ran", |_| fixture.directory.join("cwd").exists());
 }
 
 const LEGACY_STUB: &str =
@@ -479,11 +584,8 @@ const LEGACY_STUB: &str =
 
 fn run_after_degrade(fixture: &Fixture, shell: &mut Shell, reason: &str) {
     shell.send(b"print -r -- \"ran ${_FLAZSH_ENV_DEGRADED-none}\" > auto-result\r");
-    shell.wait("command executed", |_| {
-        fixture.directory.join("auto-result").exists()
-    });
     assert_eq!(
-        fs::read_to_string(fixture.directory.join("auto-result")).unwrap(),
+        shell.line(fixture, "command executed", "auto-result"),
         format!("ran {reason}\n")
     );
     assert!(fixture.directory.join("legacy_calls").exists());
@@ -519,11 +621,8 @@ fn native_environment_auto_keeps_native_when_daemon_serves_env() {
     let mut shell = Shell::start_mode(&fixture, LEGACY_STUB, "auto");
     shell.applied(&fixture);
     shell.send(b"print -r -- \"$SAFE ${_FLAZSH_ENV_DEGRADED-none}\" > auto-result\r");
-    shell.wait("command executed", |_| {
-        fixture.directory.join("auto-result").exists()
-    });
     assert_eq!(
-        fs::read_to_string(fixture.directory.join("auto-result")).unwrap(),
+        shell.line(&fixture, "command executed", "auto-result"),
         "fresh none\n"
     );
 }

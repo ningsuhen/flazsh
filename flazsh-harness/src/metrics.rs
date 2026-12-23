@@ -59,7 +59,9 @@ pub fn sample(pid: u32) -> std::io::Result<Sample> {
     }
     let pid =
         i32::try_from(pid).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: `rusage_info_v0` is a plain C struct of integers; all-zero bytes is a valid value.
     let mut raw: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
+    // SAFETY: `raw` is a live, writable `rusage_info_v0` matching the `RUSAGE_INFO_V0` flavor `proc_pid_rusage` fills; the pid is a plain integer and failure is returned as an error.
     let result = unsafe {
         libc::proc_pid_rusage(
             pid,
@@ -71,6 +73,7 @@ pub fn sample(pid: u32) -> std::io::Result<Sample> {
         return Err(std::io::Error::last_os_error());
     }
     let mut timebase = Timebase { numer: 0, denom: 0 };
+    // SAFETY: `timebase` is a live, writable struct with the C layout of `mach_timebase_info_data_t`.
     if unsafe { mach_timebase_info(&mut timebase) } != 0 || timebase.denom == 0 {
         return Err(std::io::Error::other("Mach timebase unavailable"));
     }
@@ -80,9 +83,11 @@ pub fn sample(pid: u32) -> std::io::Result<Sample> {
     };
     let mut children = [0i32; 4096];
     let capacity = std::mem::size_of_val(&children);
+    // SAFETY: `__error` returns a valid pointer to this thread's errno, so zeroing it is sound.
     unsafe {
         *libc::__error() = 0;
     }
+    // SAFETY: `children` is a live buffer and `capacity` is its exact byte size, so `proc_listpids` writes within bounds.
     let count = unsafe {
         libc::proc_listpids(
             6, // PROC_PPID_ONLY, SDK sys/proc_info.h
@@ -91,6 +96,7 @@ pub fn sample(pid: u32) -> std::io::Result<Sample> {
             capacity as i32,
         )
     };
+    // SAFETY: `__error` returns a valid pointer to this thread's errno.
     let query_errno = unsafe { *libc::__error() };
     let direct_children = if count < 0
         || (count == 0 && query_errno != 0)
@@ -192,7 +198,9 @@ mod tests {
         let current = sample(std::process::id()).unwrap();
         assert!(current.resident_bytes > 0 && current.physical_footprint_bytes > 0);
         assert!(sample(i32::MAX as u32).is_err());
+        // SAFETY: `rusage` is a plain C struct of integers; all-zero bytes is a valid value.
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `usage` is a live, writable `rusage` and `RUSAGE_SELF` is a valid target; `getrusage` has no other preconditions.
         assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
         let usage_ns = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) as u64 * 1_000_000_000
             + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) as u64 * 1_000;

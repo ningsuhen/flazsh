@@ -57,7 +57,10 @@ impl Fixture {
     }
     fn sh(&self, script: &Path, confirm: bool) -> std::process::Output {
         let mut c = Command::new("sh");
-        c.arg(script).env("HOME", &self.home).env_remove("ZDOTDIR");
+        c.arg(script)
+            .env("HOME", &self.home)
+            .env_remove("ZDOTDIR")
+            .env_remove("FLAZSH_HOME");
         if confirm {
             c.env("FLAZSH_CUTOVER_CONFIRM", "yes");
         }
@@ -257,6 +260,129 @@ fn round_trip(f: &Fixture) {
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     assert_eq!(f.tree(), before, "rollback must restore every byte");
     assert!(leftovers(f).is_empty());
+}
+
+#[test]
+fn hand_edited_candidate_is_named_by_prepare_and_saved_by_apply() {
+    let f = fixture("cutover-hand-edited", false, OH_MY_ZSH);
+    let out = prepared(&f);
+    let apply = apply_copy(&out);
+    assert!(f.sh(&apply, true).status.success());
+    let rc = f.dir().join(".zshrc");
+    let edited = format!(
+        "[[ -n $AGENT_SHELL ]] && return\n{}export FAYE_EDIT=1\nfpath+=(~/.zfunc)\n",
+        fs::read_to_string(&rc).unwrap()
+    );
+    fs::write(&rc, &edited).unwrap();
+
+    // prepare names each added line and still reports the real setup, not the candidate.
+    let r = f.prepare(&out);
+    let text = String::from_utf8_lossy(&r.stdout).into_owned();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(text.contains("3 hand-edited line(s)"), "{text}");
+    for line in [
+        "[[ -n $AGENT_SHELL ]] && return",
+        "export FAYE_EDIT=1",
+        "fpath+=(~/.zfunc)",
+    ] {
+        assert!(text.contains(&format!("  {line}\n")), "{text}");
+    }
+    assert!(text.contains("setup: oh-my-zsh"), "{text}");
+
+    // apply replaces the file, but only after saving the edited one byte for byte.
+    let r = f.sh(&apply_copy(&out), true);
+    let said = String::from_utf8_lossy(&r.stdout).into_owned();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(
+        said.contains("candidate with later edits; saved to"),
+        "{said}"
+    );
+    let state = f.home.join(".local/state/flazsh-cutover");
+    let saved: Vec<PathBuf> = fs::read_dir(&state)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("edited-")
+        })
+        .collect();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert_eq!(fs::read_to_string(saved[0].join(".zshrc")).unwrap(), edited);
+    assert_eq!(
+        fs::read_to_string(&rc).unwrap(),
+        fs::read_to_string(out.join("zshrc.candidate")).unwrap()
+    );
+    // The rollback target and the build input are still the previous config.
+    assert_eq!(
+        fs::read_to_string(state.join("latest/.zshrc")).unwrap(),
+        OH_MY_ZSH[0].1
+    );
+    assert_eq!(
+        fs::read_to_string(f.dir().join(".zshrc.pre-flazsh")).unwrap(),
+        OH_MY_ZSH[0].1
+    );
+    // An unedited candidate is not saved again.
+    let r = f.prepare(&out);
+    assert!(!String::from_utf8_lossy(&r.stdout).contains("hand-edited line"));
+    assert!(f.sh(&apply_copy(&out), true).status.success());
+    assert_eq!(
+        fs::read_dir(&state).unwrap().count(),
+        3,
+        "backup, latest, one edited copy"
+    );
+}
+
+#[test]
+fn prepare_and_the_scripts_say_what_to_run_next() {
+    let f = fixture("cutover-next-steps", false, VANILLA);
+    let out = f.root.join("stage");
+    let r = f.prepare(&out);
+    let text = String::from_utf8_lossy(&r.stdout).into_owned();
+    let at = |name: &str| text.find(name).unwrap_or_else(|| panic!("{name}: {text}"));
+    let order = [
+        "backup.sh",
+        "install-assets.sh",
+        "build-store.sh",
+        "apply.sh",
+        "rollback.sh",
+    ];
+    assert!(
+        order.windows(2).all(|pair| at(pair[0]) < at(pair[1])),
+        "{text}"
+    );
+
+    // Nothing installed yet: build-store names the script that provides its tool.
+    let r = f.sh(&out.join("build-store.sh"), false);
+    let said = String::from_utf8_lossy(&r.stderr).into_owned();
+    assert!(!r.status.success());
+    assert!(said.contains("install-assets.sh first"), "{said}");
+    assert!(
+        !f.home.join(".local/share/flazsh").exists(),
+        "nothing written before the check"
+    );
+
+    // preflight pairs every failed check with its fix.
+    let r = f.sh(&out.join("preflight.sh"), false);
+    let said = String::from_utf8_lossy(&r.stdout).into_owned();
+    assert!(!r.status.success());
+    let fails = said.lines().filter(|line| line.starts_with("FAIL")).count();
+    let fixes = said
+        .lines()
+        .filter(|line| line.starts_with("      fix: "))
+        .count();
+    assert!(fails >= 5 && fails == fixes, "{said}");
+    assert!(
+        said.contains("fix: run sh ") && said.contains("/install-assets.sh"),
+        "{said}"
+    );
+    assert!(said.contains("/build-store.sh"), "{said}");
+    assert!(
+        said.contains("ok    live .zshrc unchanged since review"),
+        "{said}"
+    );
+    assert!(said.ends_with("then run apply.sh again\n"), "{said}");
 }
 
 #[test]
@@ -511,4 +637,31 @@ fn install_assets_compiles_zwc_and_installs_ctl_atomically() {
     assert!(stray.is_empty());
     // Cleanup so the next fixture run can delete read-only assets.
     let _ = Command::new("chmod").args(["-R", "u+w"]).arg(&fh).status();
+}
+
+#[test]
+fn help_exits_zero() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_flazsh-cutover"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("usage: flazsh-cutover"));
+    let bin = env!("CARGO_BIN_EXE_flazsh-cutover");
+    let version = std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(version.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        format!("flazsh-cutover {}", env!("CARGO_PKG_VERSION"))
+    );
+    let bad = std::process::Command::new(bin)
+        .arg("no-such-command")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(err.starts_with("usage: flazsh-cutover"), "{err}");
 }

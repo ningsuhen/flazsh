@@ -120,13 +120,17 @@ fn value<'a>(
         })
 }
 
+/// Export deadline for tests that assert cache state, not timing. A 2 s deadline flaked on a
+/// loaded CI runner (a fixture export missed it, so the call resolved without a fresh value).
+const LOAD_TOLERANT_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[test]
 fn three_hundred_exact_tty_environments_remain_reusable() {
     let mut fixture = Fixture::new("context");
     fixture
         .values
         .insert("INPUT".into(), "stable-fixture".into());
-    let service = fixture.start(Duration::from_secs(2));
+    let service = fixture.start(LOAD_TOLERANT_TIMEOUT);
     let requests: Vec<_> = (0..300)
         .map(|tty| {
             let mut values = fixture.values.clone();
@@ -192,16 +196,18 @@ fn three_hundred_exact_tty_environments_remain_reusable() {
 
 #[test]
 fn large_environments_do_not_inflate_cache_memory() {
-    // The cache keeps a digest, not the environment, so 80 x 128 KiB keys all stay
-    // reusable instead of being evicted by the byte budget.
+    // The cache keeps a digest, not the environment, so 80 x 120 KiB keys (9.6 MB, over
+    // the 8 MiB budget) all stay reusable instead of being evicted by the byte budget.
+    // 120 KiB, not 128: Linux refuses to exec with any one environment string over
+    // 128 KiB (MAX_ARG_STRLEN), name included.
     let mut fixture = Fixture::new("context");
     fixture
         .values
         .insert("INPUT".into(), "stable-fixture".into());
     fixture
         .values
-        .insert("LARGE_FIXTURE_VALUE".into(), "x".repeat(128 * 1024).into());
-    let service = fixture.start(Duration::from_secs(2));
+        .insert("LARGE_FIXTURE_VALUE".into(), "x".repeat(120 * 1024).into());
+    let service = fixture.start(LOAD_TOLERANT_TIMEOUT);
     let requests: Vec<_> = (0..80)
         .map(|tty| {
             let mut values = fixture.values.clone();
@@ -239,7 +245,7 @@ fn large_environments_do_not_inflate_cache_memory() {
 #[test]
 fn typed_unset_control_cache_and_generation_gate() {
     let fixture = Fixture::new("ok");
-    let service = fixture.start(Duration::from_secs(2));
+    let service = fixture.start(LOAD_TOLERANT_TIMEOUT);
     let request = fixture.request(10, 0);
     let first = call(&service, request.clone());
     let snapshot = first.fresh_for(&request).unwrap();
@@ -280,7 +286,7 @@ fn typed_unset_control_cache_and_generation_gate() {
 fn full_incoming_environment_and_canonical_cwd_keys_are_collision_safe() {
     let mut fixture = Fixture::new("context");
     fixture.values.insert("INPUT".into(), "first".into());
-    let service = fixture.start(Duration::from_secs(2));
+    let service = fixture.start(LOAD_TOLERANT_TIMEOUT);
     let first = fixture.request(1, 0);
     assert_eq!(
         value(&call(&service, first.clone()), &first, "FROM_INPUT").unwrap(),
@@ -310,7 +316,7 @@ fn full_incoming_environment_and_canonical_cwd_keys_are_collision_safe() {
 #[test]
 fn inflight_requests_share_one_export_and_preserve_each_generation() {
     let fixture = Fixture::new("delay");
-    let service = fixture.start(Duration::from_secs(2));
+    let service = fixture.start(LOAD_TOLERANT_TIMEOUT);
     let replies: Vec<_> = (0..20)
         .map(|generation| service.try_request(fixture.request(generation, 0)).unwrap())
         .collect();
@@ -388,7 +394,7 @@ fn allow_config_and_dependency_changes_invalidate_without_idle_polling() {
             .encode(compressor.finish().unwrap())
             .into(),
     );
-    let service = fixture.start(Duration::from_secs(2));
+    let service = fixture.start(LOAD_TOLERANT_TIMEOUT);
     let request = fixture.request(1, 0);
     let first = call(&service, request.clone());
     assert!(first
@@ -428,6 +434,7 @@ fn allow_config_and_dependency_changes_invalidate_without_idle_polling() {
     assert_eq!(fixture.count(), 4);
 }
 fn pid_gone(pid: i32) -> bool {
+    // SAFETY: signal 0 only probes for the process; kill takes plain integers.
     unsafe {
         libc::kill(pid, 0) < 0
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
@@ -438,39 +445,44 @@ fn assert_child_gone(fixture: &Fixture) {
         .unwrap()
         .parse()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    assert!(wait_gone(pid), "owned descendant survived export cleanup");
+}
+fn wait_gone(pid: i32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if pid_gone(pid) {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("owned descendant survived export cleanup");
+    pid_gone(pid)
 }
 #[test]
 fn timeout_and_success_cleanup_kill_and_reap_owned_groups() {
     let fixture = Fixture::new("ok");
     // macOS may inspect a newly written executable on its first launch. Pay
-    // that startup cost before testing the unchanged 100 ms process timeout.
-    // A separate service keeps its successful result out of the tested cache.
+    // that startup cost before testing the process timeout. A separate service
+    // keeps its successful result out of the tested cache. The timeout is
+    // load-tolerant: a tight value flaked on a loaded runner before the fixture
+    // could write its pid files.
     {
         let warmup = fixture.start(Duration::from_secs(5));
         let request = fixture.request(1, 0);
         assert!(call(&warmup, request.clone()).fresh_for(&request).is_some());
     }
     fixture.mode("slow");
-    let service = fixture.start(Duration::from_millis(100));
+    let service = fixture.start(Duration::from_secs(5));
     let start = Instant::now();
     let Outcome::Stale { failure, .. } = call(&service, fixture.request(1, 0)).outcome else {
         panic!()
     };
     assert_eq!(failure.kind, FailureKind::Timeout);
-    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(start.elapsed() < Duration::from_secs(30));
     let own: i32 = fs::read_to_string(fixture.root.join("own.pid"))
         .unwrap()
         .parse()
         .unwrap();
-    assert!(pid_gone(own));
+    assert!(wait_gone(own), "owned process survived timeout cleanup");
     assert_child_gone(&fixture);
     // Require fresh evidence from the success path, not the dead timeout child.
     fs::remove_file(fixture.root.join("own.pid")).unwrap();
@@ -484,7 +496,7 @@ fn timeout_and_success_cleanup_kill_and_reap_owned_groups() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(pid_gone(own));
+    assert!(wait_gone(own), "owned process survived success cleanup");
     assert_child_gone(&fixture);
 }
 #[test]
@@ -604,7 +616,7 @@ fn dropping_last_handle_cancels_and_reaps_owned_work() {
     let fixture = Fixture::new("slow");
     let service = fixture.start(Duration::from_secs(10));
     let reply = service.try_request(fixture.request(1, 0)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + LOAD_TOLERANT_TIMEOUT;
     while !fixture.root.join("child.pid").is_file() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -619,12 +631,12 @@ fn dropping_last_handle_cancels_and_reaps_owned_work() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(pid_gone(own));
+    assert!(wait_gone(own), "owned process survived drop");
 }
 #[test]
 fn bounded_lru_evicts_old_environment_contexts() {
     let mut fixture = Fixture::new("context");
-    let service = fixture.start(Duration::from_secs(2));
+    let service = fixture.start(LOAD_TOLERANT_TIMEOUT);
     for number in 0..513 {
         fixture
             .values

@@ -51,10 +51,28 @@ const FILES: &[(&str, &str, bool)] = &[
 /// keeps the profile build (which sources the rc itself) from recursing.
 pub const MANUAL_LINE: &str = r#"[[ -n $FLAZSH_PROFILE_RC ]] || { export FLAZSH_HISTORY_ENABLED=1 FLAZSH_DIRECTORIES_ENABLED=1 FLAZSH_CTL=${FLAZSH_HOME:-$HOME/.local/share/flazsh}/bin/flazsh-ctl; builtin source ${FLAZSH_HOME:-$HOME/.local/share/flazsh}/store/current/init.zsh; builtin source ${FLAZSH_HOME:-$HOME/.local/share/flazsh}/runtime/init.zsh; }"#;
 
+/// The staged scripts in the order to run them, as shown after `prepare`.
+pub fn next_steps(out: &Path) -> String {
+    let out = out.display();
+    format!(
+        "run in this order (each script says what it does in its first lines):\n  \
+         1. sh {out}/backup.sh\n  \
+         2. sh {out}/install-assets.sh\n  \
+         3. sh {out}/build-store.sh\n  \
+         4. FLAZSH_CUTOVER_CONFIRM=yes sh {out}/apply.sh   (runs preflight.sh first; without the variable it is a dry run)\n  \
+         undo: sh {out}/rollback.sh"
+    )
+}
+
 #[derive(Debug)]
 pub enum Outcome {
-    /// Everything staged; `diff` is the dry-run diff of `.zshrc`.
-    Staged { diff: String, setup: Setup },
+    /// Everything staged; `diff` is the dry-run diff of `.zshrc`. `edits` are the lines a
+    /// live, already installed candidate carries that the new candidate lacks.
+    Staged {
+        diff: String,
+        setup: Setup,
+        edits: Vec<String>,
+    },
     /// `.zshrc` must not be edited; add `line` to `file` by hand.
     Manual { file: PathBuf, reason: &'static str },
 }
@@ -84,6 +102,19 @@ fn uneditable(rc: &Path) -> Result<Option<&'static str>> {
     } else {
         None
     })
+}
+
+/// Lines added by hand to an installed candidate: those of `live` the new `candidate` lacks.
+/// Empty when `live` is not a candidate (it is then the previous config, kept whole).
+fn hand_edits(live: &str, candidate: &str) -> Vec<String> {
+    if !live.contains(detect::CANDIDATE_MARKER) {
+        return Vec::new();
+    }
+    live.lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty() && !candidate.lines().any(|c| c.trim_end() == *line))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Stage everything into `out`.
@@ -133,8 +164,13 @@ pub fn prepare(home: &Path, zdotdir: Option<&Path>, repo: &Path, out: &Path) -> 
         .output()?;
     let text = String::from_utf8_lossy(&diff.stdout).into_owned();
     fs::write(out.join("dry-run.diff"), &text)?;
+    let edits = hand_edits(
+        &fs::read_to_string(&live).unwrap_or_default(),
+        &fs::read_to_string(out.join("zshrc.candidate"))?,
+    );
     Ok(Outcome::Staged {
         diff: text,
         setup: detect(&read_config(&zdot)),
+        edits,
     })
 }

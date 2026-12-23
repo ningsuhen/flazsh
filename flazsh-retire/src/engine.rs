@@ -258,6 +258,15 @@ pub struct Engine {
     execute: bool,
 }
 
+/// Whether two paths name one file, through symlinks and hard links alike.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
 fn write_beside(target: &Path, bytes: &[u8], like: &Path) -> Result<()> {
     let mut name = target.file_name().context("file name")?.to_owned();
     name.push(format!(".new.{}", std::process::id()));
@@ -380,7 +389,8 @@ impl Engine {
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
         let db = self.layout.histdb();
-        if db.is_file() {
+        // flazsh keeps the histdb schema, so the two can be one file: its rows are already there.
+        if db.is_file() && !same_file(&db, &self.layout.database()) {
             for entry in import::read_histdb(&db)? {
                 seen.insert((entry.command.clone(), entry.started));
                 entries.push(entry);

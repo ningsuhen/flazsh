@@ -103,9 +103,14 @@ builtin unsetopt aliases
   }
 
   autoload -Uz add-zsh-hook
+  # Before the adapters add their zle hooks: unwrap highlighter-wrapped hook dispatchers.
+  source "$adapter_dir/hook-repair.zsh" || return 1
   source "$adapter_dir/suggestions.zsh" || return 1
+  source "$adapter_dir/resume.zsh" || return 1
   source "$adapter_dir/history.zsh" || return 1
   source "$adapter_dir/directories.zsh" || return 1
+  source "$adapter_dir/completion.zsh" || return 1
+  [[ ! -r $adapter_dir/updown.zsh ]] || source "$adapter_dir/updown.zsh" || return 1
   typeset -gi _FLAZSH_HISTORY_ACTIVE=0
   # Validate the complete writer/ledger pair before enabling either provider.
   [[ -r $adapter_dir/history-events.zsh && -r $adapter_dir/utility.zsh ]] || return 1

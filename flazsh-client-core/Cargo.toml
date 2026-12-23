@@ -13,3 +13,6 @@ crate-type = ["rlib", "staticlib"]
 [features]
 default = []
 module = []
+
+[lints]
+workspace = true

@@ -63,16 +63,23 @@ struct Entry {
 
 /// `None` is a cold cache, never a request to synchronously discover a repository.
 pub struct Cached {
+    /// The cached snapshot, or `None` when cold.
     pub snapshot: Option<Arc<Snapshot>>,
+    /// True if the snapshot is out of date or a refresh is pending.
     pub stale: bool,
 }
+/// A rendered prompt pair.
 pub struct Rendered {
+    /// Left prompt text.
     pub left: String,
+    /// Right prompt text.
     pub right: String,
+    /// True if the git data shown may be stale.
     pub stale: bool,
 }
 
 #[derive(Default)]
+/// Per-directory snapshot cache with generations, cooldowns and bounded eviction.
 pub struct Cache {
     entries: HashMap<PathBuf, Entry>,
     generation: u64,
@@ -108,6 +115,7 @@ impl Cache {
     ) -> Cached {
         self.lookup_covered(directory, now, false, submit)
     }
+    /// Like `lookup`, but `covered` says the worktree is under native watch, so age alone does not mark it stale.
     pub fn lookup_covered(
         &mut self,
         directory: &Path,
@@ -315,6 +323,7 @@ impl Cache {
         // Later events in the burst must not push the trailing recompute back.
         entry.hold_until = entry.hold_until.or(hold);
     }
+    /// True if a git job for `directory` is in flight.
     pub fn pending(&self, directory: &Path) -> bool {
         self.entries
             .get(directory)
@@ -366,6 +375,7 @@ pub struct Service {
     groups: HashMap<PathBuf, Option<Instant>>,
 }
 impl Service {
+    /// The project containing `directory`, from cache.
     pub fn project(&self, directory: &Path) -> Option<background::Project> {
         self.cache.project(directory)
     }
@@ -373,6 +383,7 @@ impl Service {
     pub fn snapshot(&self, directory: &Path) -> Option<Arc<Snapshot>> {
         self.cache.entries.get(directory)?.snapshot.clone()
     }
+    /// Starts the worker pool and an empty service.
     pub fn start() -> std::io::Result<Self> {
         let (sender, completed, ready) = background::workers_notified()?;
         Ok(Self {
@@ -386,6 +397,7 @@ impl Service {
             groups: HashMap::new(),
         })
     }
+    /// Records that shell `session` is interested in `directory`, releasing its previous one.
     pub fn retain(&mut self, session: u64, directory: &Path) {
         if let Some(previous) = self.interests.insert(session, directory.to_owned()) {
             if previous != directory {
@@ -393,6 +405,7 @@ impl Service {
             }
         }
     }
+    /// Drops `session`'s interest, cancelling work nobody else needs.
     pub fn release(&mut self, session: u64) {
         if let Some(directory) = self.interests.remove(&session) {
             self.cancel_unused(&directory);
@@ -454,17 +467,24 @@ impl Service {
             || self.interests.values().any(|path| path == directory)
     }
     fn cancel_unused(&mut self, directory: &Path) {
-        if !self.interested(directory) && self.cache.pending(directory) {
+        // A first job runs to its end: cancelled on every Enter, a slow one would never land.
+        if !self.interested(directory)
+            && self.cache.pending(directory)
+            && self.snapshot(directory).is_some()
+        {
             self.cache.invalidate(directory, Instant::now());
             self.sender.prune_cancelled();
         }
     }
+    /// True if a git job for `directory` is in flight.
     pub fn pending(&self, directory: &Path) -> bool {
         self.cache.pending(directory)
     }
+    /// Current worker queue depth and running jobs.
     pub fn work_stats(&self) -> background::WorkStats {
         self.sender.work_stats()
     }
+    /// Signalled when a result or watch event is ready to poll.
     pub fn notification(&self) -> Arc<tokio::sync::Notify> {
         self.ready.clone()
     }
@@ -477,18 +497,23 @@ impl Service {
     pub fn cache_len(&self) -> usize {
         self.cache.entries.len()
     }
+    /// Watcher counters and gauges.
     pub fn watch_stats(&self) -> crate::watch::Stats {
         self.sender.watcher().stats()
     }
+    /// Invalidates every watched worktree.
     pub fn invalidate_all(&self) {
         self.sender.watcher().invalidate_all();
     }
+    /// Watches `targets` under `label` for non-git consumers; false if refused (limits).
     pub fn register_external(&self, label: String, targets: Vec<crate::watch::Target>) -> bool {
         self.sender.watcher().register_external(label, targets)
     }
+    /// Takes pending external watch events.
     pub fn drain_external(&self) -> Vec<crate::watch::ExternalEvent> {
         self.sender.watcher().drain_external()
     }
+    /// Applies finished jobs and watch events; returns the sorted, deduplicated directories whose state changed.
     pub fn poll_completed(&mut self, now: Instant) -> Vec<PathBuf> {
         let mut changed = Vec::new();
         let mut invalidated = HashSet::new();
@@ -548,6 +573,7 @@ impl Service {
         changed.dedup();
         changed
     }
+    /// Cached state for `directory`, scheduling a refresh job if needed; never blocks.
     pub fn lookup(&mut self, directory: &Path, now: Instant) -> Cached {
         let cached = self.lookup_internal(directory, now);
         self.watch_interests
@@ -569,6 +595,7 @@ impl Service {
             .filter(|until| *until > now)
             .min()
     }
+    /// The shared git-lane counters.
     pub fn git_counters(&self) -> &Arc<background::GitCounters> {
         self.sender.watcher().counters()
     }
@@ -600,6 +627,7 @@ impl Service {
         }
         cached
     }
+    /// Marks `directory` dirty so the next lookup refreshes it.
     pub fn invalidate(&mut self, directory: &Path, now: Instant) {
         self.cache.invalidate(directory, now);
     }
@@ -618,6 +646,7 @@ impl Service {
         }
         rendered
     }
+    /// Like `render`, also recording `session`'s interest in the request's directory.
     pub fn render_for(
         &mut self,
         session: u64,
@@ -678,6 +707,30 @@ mod cancellation_tests {
         git2::Repository::init(&path).unwrap();
         service.retain(1, &path);
         service.lookup_internal(&path, Instant::now());
+        let first = &service.cache.entries[&path];
+        let generation = first.pending.unwrap();
+        let first = first.cancellation.clone().unwrap();
+        service.release(1);
+        assert!(!first.cancelled(), "a first job runs to its end");
+        // With a snapshot in hand, a refresh nobody wants is cancelled.
+        assert!(service.cache.complete(
+            background::GitResult {
+                directory: path.clone(),
+                generation,
+                elapsed: Duration::from_millis(1),
+                result: Ok(Snapshot {
+                    worktree: Some(path.clone()),
+                    project: None,
+                    git: None,
+                    directory: Default::default(),
+                    has_envrc: false,
+                }),
+            },
+            Instant::now(),
+        ));
+        service.retain(1, &path);
+        service.cache.invalidate(&path, Instant::now());
+        service.lookup_internal(&path, Instant::now());
         let token = service
             .cache
             .entries
@@ -692,9 +745,9 @@ mod cancellation_tests {
         service.release(2);
         assert!(token.cancelled());
         assert!(!service.pending(&path));
-        assert_eq!(service.work_stats().queued, 0);
+        // The spared first job may still be queued: it runs, then the workers are idle.
         let deadline = Instant::now() + Duration::from_secs(3);
-        while service.work_stats().running != 0 {
+        while service.work_stats().running != 0 || service.work_stats().queued != 0 {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }

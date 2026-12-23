@@ -4,6 +4,7 @@
 //! must not be scheduled across a thread pool). The git and history lanes are
 //! dedicated threads added in later steps.
 
+use flazsh::metrics;
 use flazsh::state::{fresh_boot_id, DaemonState};
 use flazsh::transport::Server;
 
@@ -19,7 +20,17 @@ async fn main() -> anyhow::Result<()> {
     flazsh::transport::raise_fd_limit();
 
     let boot_id = fresh_boot_id();
-    tracing::info!(boot_id, "flazsh daemon starting");
+    let boot_ms = metrics::unix_ms();
+    metrics::start_boot(boot_ms);
+    metrics::start_build_id();
+    // The machine's uptime names a start right after a reboot, and with it the
+    // slow cold-cache git jobs that follow, without reading the system logs.
+    match system_uptime_s() {
+        Some(system_uptime_s) => {
+            tracing::info!(boot_id, system_uptime_s, "flazsh daemon starting")
+        }
+        None => tracing::info!(boot_id, "flazsh daemon starting"),
+    }
 
     let state = DaemonState::new(boot_id);
     if let Some(executable) =
@@ -31,26 +42,66 @@ async fn main() -> anyhow::Result<()> {
             .enable(flazsh_env::Config::new(executable))?;
     }
     let mut shadow = None;
+    let mut history_for_hints = None;
+    let mut sink = None;
+    let mut gate_keeper = GateKeeper::default();
     if let Some(path) = std::env::var_os("FLAZSH_HISTORY_DB") {
         let mode = if std::env::var("FLAZSH_HISTORY_MODE").as_deref() == Ok("read-write") {
             flazsh_service::Mode::ReadWrite
         } else {
             flazsh_service::Mode::ReadOnly
         };
-        let (service, ready) =
-            flazsh_service::Service::start(std::path::PathBuf::from(&path), mode)?;
-        ready.await??;
-        if mode == flazsh_service::Mode::ReadOnly {
-            shadow = Some((std::path::PathBuf::from(path), service.clone()));
+        sink = metrics::Sink::beside(Some(std::path::Path::new(&path)), boot_ms);
+        // A corrupt, unreadable or full store degrades the daemon (history ops answer ERROR,
+        // the transport, prompt and editor lanes keep serving) rather than ending every shell's
+        // connection.
+        let started = match flazsh_service::Service::start(std::path::PathBuf::from(&path), mode) {
+            Ok((service, ready)) => ready.await?.map(|_| service),
+            Err(error) => Err(error),
+        };
+        match started {
+            Ok(service) => {
+                if mode == flazsh_service::Mode::ReadOnly {
+                    shadow = Some((std::path::PathBuf::from(&path), service.clone()));
+                }
+                history_for_hints = Some((
+                    std::path::PathBuf::from(&path),
+                    mode == flazsh_service::Mode::ReadWrite,
+                ));
+                gate_keeper = GateKeeper::new(
+                    std::path::PathBuf::from(&path),
+                    mode == flazsh_service::Mode::ReadWrite,
+                );
+                state.set_history(service, mode == flazsh_service::Mode::ReadWrite);
+            }
+            Err(error) => {
+                tracing::error!(%error, history = ?path, "history unavailable; serving without it");
+            }
         }
-        state.set_history(service, mode == flazsh_service::Mode::ReadWrite);
     }
+    // Off (the default) starts nothing and leaves every frame as it was.
+    state.hints.start(flazsh::hints::Settings {
+        mode: flazsh_hints::config::mode(std::env::var("FLAZSH_HINTS").ok().as_deref()),
+        history: history_for_hints,
+        log: std::env::var_os("FLAZSH_HINTS_LOG")
+            .filter(|path| !path.is_empty())
+            .map(Into::into),
+        path: flazsh_hints::probe::search_path(),
+        deadline: flazsh::hints::DEADLINE,
+    })?;
     state.prompt.start()?;
+    // The STATUS op (per-pane git/dir/job state for status bars), off by default.
+    if std::env::var("FLAZSH_STATUS")
+        .is_ok_and(|value| matches!(value.as_str(), "on" | "1" | "true"))
+    {
+        state.enable_status();
+        tracing::info!("status lane enabled");
+    }
     if let Some((path, service)) = shadow {
         watch_shadow_history(state.prompt.clone(), path, service)?;
     }
     tokio::spawn(state.prompt.clone().run_updates());
-    tokio::spawn(log_stats(state.clone()));
+    tokio::spawn(log_stats(state.clone(), gate_keeper, sink.clone()));
     let server = Server::new(state.clone());
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -62,18 +113,33 @@ async fn main() -> anyhow::Result<()> {
         _ = interrupt.recv() => tracing::info!("SIGINT received; shutting down"),
     }
 
+    if let Some(sink) = &sink {
+        metrics::write_at_exit(&state, sink).await;
+    }
     tracing::info!(sessions = state.session_count(), "flazsh daemon stopped");
     Ok(())
 }
 
-const USAGE: &str = "usage: flazsh\n\nThe flazsh daemon takes no arguments; it is configured by environment:\n  FLAZSH_HISTORY_DB    history database to serve (unset: no history)\n  FLAZSH_HISTORY_MODE  read-write to record history (default: read-only)\n  FLAZSH_DIRENV        direnv executable (empty: disable)\n  FLAZSH_LOCK, TMPDIR  lock file and socket location\n  RUST_LOG             log filter (default: flazsh=info)";
+const USAGE: &str = "usage: flazsh [refit | --version]\n\nThe flazsh daemon takes no arguments; it is configured by environment:\n  FLAZSH_HISTORY_DB    history database to serve (unset: no history)\n  FLAZSH_HISTORY_MODE  read-write to record history (default: read-only)\n  FLAZSH_DIRENV        direnv executable (empty: disable)\n  FLAZSH_HINTS         failure hints: off (default), shadow (compute and log only) or show\n  FLAZSH_HINTS_LOG     file for the hints shadow log, one JSON line per hinted failure (unset: none)\n  FLAZSH_STATUS        the STATUS op (per-pane git/dir/job state): off (default) or on\n  FLAZSH_HIGHLIGHT     1 to serve syntax highlighting in edit replies (default: off)\n  FLAZSH_SOCKET        socket path (default: $TMPDIR/flazsh-$UID.sock); pair with FLAZSH_LOCK\n  FLAZSH_LOCK, TMPDIR  lock file and socket location\n  RUST_LOG             log filter (default: flazsh=info)\n\n`flazsh refit` refits the ghost show gate from FLAZSH_HISTORY_DB (the daemon runs it daily\nat low priority). The gate is off until <db>.gate exists: every ghost shows, and a better fit\nis written to <db>.gate.candidate; rename it to <db>.gate to turn the gate on.";
 
 /// The daemon takes no arguments. `Some(exit code)` means print and stop; a stray flag must
-/// never start (or fight over the lock of) a daemon.
+/// never start (or fight over the lock of) a daemon. `refit` is a one-shot job.
 fn startup_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<i32> {
     match args.next()?.to_str() {
+        Some("refit") if args.next().is_none() => Some(refit()),
+        // Hidden: one git job in a child the daemon's watchdog can kill (flazsh-prompt).
+        Some("__git-job") => match args.next() {
+            Some(directory) if args.next().is_none() => Some(
+                flazsh_prompt::background::run_job_child(std::path::Path::new(&directory)),
+            ),
+            _ => Some(2),
+        },
         Some("-h" | "--help") => {
             println!("{USAGE}");
+            Some(0)
+        }
+        Some("-V" | "--version") if args.next().is_none() => {
+            println!("flazsh {}", env!("CARGO_PKG_VERSION"));
             Some(0)
         }
         _ => {
@@ -143,8 +209,17 @@ mod startup_tests {
         assert_eq!(startup_args(["-h".into()].into_iter()), Some(0));
         assert_eq!(startup_args(["--bogus".into()].into_iter()), Some(2));
         assert_eq!(
+            startup_args(["refit".into(), "--now".into()].into_iter()),
+            Some(2),
+            "refit takes no flags"
+        );
+        assert_eq!(
             startup_args(["x".into(), "--help".into()].into_iter()),
             Some(2)
+        );
+        assert_eq!(startup_args(["--version".into()].into_iter()), Some(0));
+        assert!(
+            super::USAGE.contains("FLAZSH_SOCKET") && super::USAGE.contains("FLAZSH_HIGHLIGHT")
         );
     }
 }
@@ -362,6 +437,11 @@ mod tests {
     use flazsh_history::{Event, EventKind, History};
     use flazsh_service::{Request, Response, Service};
     use std::time::Duration;
+    #[test]
+    fn system_uptime_is_known_and_sane() {
+        let uptime = system_uptime_s().expect("uptime");
+        assert!(uptime > 0 && uptime < 10 * 365 * 86_400, "{uptime}");
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn external_wal_commit_refreshes_global_search_and_suggestions() {
@@ -467,14 +547,208 @@ mod tests {
     }
 }
 
+/// Seconds since the machine booted.
+fn system_uptime_s() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut boot = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        let mut size = std::mem::size_of::<libc::timeval>();
+        let mut name = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+        // SAFETY: `name` is a valid 2-element MIB for KERN_BOOTTIME; `boot` is a live timeval and `size` holds its exact size, so sysctl writes within bounds. A null new-value pointer with length 0 means read-only.
+        let read = unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                2,
+                (&mut boot as *mut libc::timeval).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        (read == 0 && boot.tv_sec > 0).then(|| now.saturating_sub(boot.tv_sec as u64))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let text = std::fs::read_to_string("/proc/uptime").ok()?;
+        text.split('.').next()?.trim().parse().ok()
+    }
+}
+
+fn refit() -> i32 {
+    let Some(history) = std::env::var_os("FLAZSH_HISTORY_DB").filter(|path| !path.is_empty())
+    else {
+        eprintln!("flazsh refit: FLAZSH_HISTORY_DB is not set");
+        return 2;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64);
+    match flazsh_service::refit::run(std::path::Path::new(&history), now) {
+        Ok(decision) => {
+            println!("{}", decision.summary());
+            0
+        }
+        Err(error) => {
+            eprintln!("flazsh refit: {error}");
+            1
+        }
+    }
+}
+
+/// The mtimes of the gate files, so `reload` skips re-reading unchanged files.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct GateMtimes {
+    gate: Option<std::time::SystemTime>,
+    live: Option<std::time::SystemTime>,
+}
+
+/// Keeps the live show gate in step with `<history>.gate` and the live gate's fitted
+/// estimates in step with `<history>.gate.live`, and, for the daemon that records
+/// history, refits them once a day in a low-priority child process (its memory and any
+/// failure stay out of the daemon).
+#[derive(Default)]
+struct GateKeeper {
+    history: Option<std::path::PathBuf>,
+    records: bool,
+    loaded: GateMtimes,
+    child: Option<std::process::Child>,
+}
+
+impl GateKeeper {
+    const REFIT_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+    fn new(history: std::path::PathBuf, records: bool) -> Self {
+        Self {
+            history: Some(history),
+            records,
+            ..Self::default()
+        }
+    }
+
+    fn tick(&mut self) {
+        let Some(history) = self.history.clone() else {
+            return;
+        };
+        self.reload(&history);
+        if let Some(child) = &mut self.child {
+            if matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            self.child = None;
+            // The refit may have written a new gate: pick it up now, not in 5 minutes.
+            self.reload(&history);
+        }
+        if self.records {
+            self.maybe_refit(&history);
+        }
+    }
+
+    fn reload(&mut self, history: &std::path::Path) {
+        let gate_path = flazsh_service::refit::gate_path(history);
+        let live_path = flazsh_service::refit::live_gate_path(history);
+        let gate_modified = std::fs::metadata(&gate_path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        let live_modified = std::fs::metadata(&live_path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        let loaded = GateMtimes {
+            gate: gate_modified,
+            live: live_modified,
+        };
+        if self.loaded == loaded {
+            return;
+        }
+        self.loaded = loaded;
+        use flazsh_history::suggest::{set_estimate_gate, set_live_gate};
+        // The show gate: `<history>.gate`, opt-in. Absent → off (every ghost shows).
+        let show_gate = gate_modified.and_then(|_| flazsh_service::refit::load_gate(&gate_path));
+        match show_gate {
+            Some(gate) => {
+                set_live_gate(Some(gate));
+                tracing::info!(threshold = gate.threshold, "show gate on (opted in)");
+            }
+            None => {
+                set_live_gate(None);
+                if gate_modified.is_some() {
+                    tracing::warn!("show gate file unreadable or invalid; every ghost shows");
+                }
+            }
+        }
+        // The estimate gate: the live gate's fitted map, read only when the show gate is off
+        // (when it is on, `estimate_gate()` uses the show gate's own map).
+        set_estimate_gate(
+            flazsh_service::refit::load_gate(&live_path)
+                .unwrap_or(flazsh_history::suggest::Gate::DEFAULT),
+        );
+    }
+
+    fn maybe_refit(&mut self, history: &std::path::Path) {
+        let marker = flazsh_service::refit::marker_path(history);
+        let last = std::fs::metadata(&marker).and_then(|meta| meta.modified());
+        match last {
+            Ok(last) if last.elapsed().unwrap_or_default() < Self::REFIT_EVERY => return,
+            // The first refit runs a day after the first start, not at every deploy.
+            Err(_) => {
+                let _ = std::fs::write(&marker, "first start\n");
+                return;
+            }
+            Ok(_) => {}
+        }
+        // Mark the attempt first: a refit that dies is not retried every 5 minutes.
+        let _ = std::fs::write(&marker, "started\n");
+        let Ok(executable) = std::env::current_exe() else {
+            return;
+        };
+        let mut command = if std::path::Path::new("/usr/bin/taskpolicy").exists() {
+            // macOS: background CPU and I/O priority.
+            let mut command = std::process::Command::new("/usr/bin/taskpolicy");
+            command.arg("-b").arg(executable);
+            command
+        } else {
+            let mut command = std::process::Command::new(executable);
+            use std::os::unix::process::CommandExt;
+            // SAFETY: setpriority is async-signal-safe; no allocation before exec.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                    Ok(())
+                });
+            }
+            command
+        };
+        command
+            .arg("refit")
+            .env("FLAZSH_HISTORY_DB", history)
+            .stdin(std::process::Stdio::null());
+        match command.spawn() {
+            Ok(child) => {
+                tracing::info!(pid = child.id(), "show gate refit started");
+                self.child = Some(child);
+            }
+            Err(error) => tracing::warn!(%error, "show gate refit could not start"),
+        }
+    }
+}
+
 /// One INFO summary line every 5 minutes, only when a counter moved.
-async fn log_stats(state: DaemonState) {
+async fn log_stats(state: DaemonState, mut gate_keeper: GateKeeper, sink: Option<metrics::Sink>) {
     let mut previous: Vec<(&str, u64)> = Vec::new();
+    let mut cadence = metrics::Cadence::default();
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
     tick.tick().await;
+    gate_keeper.tick();
     loop {
         tick.tick().await;
         trim_stderr_log();
+        gate_keeper.tick();
         let Some(service) = state.history() else {
             continue;
         };
@@ -488,6 +762,16 @@ async fn log_stats(state: DaemonState) {
             .ne(previous
                 .iter()
                 .filter(|(name, _): &&(&str, u64)| *name != "footprint_kb"));
+        if let Some(sink) = &sink {
+            if cadence.due(moved) {
+                let mut snapshot = metrics::capture(&state, &service, sink.boot_ms);
+                snapshot
+                    .counters
+                    .extend(metrics::utility(&service, metrics::UTILITY_WAIT).await);
+                let path = sink.path.clone();
+                let _ = tokio::task::spawn_blocking(move || metrics::write(&path, &snapshot)).await;
+            }
+        }
         if !moved {
             continue;
         }

@@ -17,7 +17,12 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// Paths currently open or mapped by any live `zsh` process, from `lsof`.
 /// An unreadable result is an error: the caller must then delete nothing.
 pub fn open_paths_of_zsh() -> Result<Vec<PathBuf>> {
-    let output = Command::new("/usr/sbin/lsof")
+    // macOS keeps lsof in /usr/sbin, Linux in /usr/bin.
+    let lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"]
+        .into_iter()
+        .find(|path| Path::new(path).exists())
+        .unwrap_or("/usr/sbin/lsof");
+    let output = Command::new(lsof)
         .args(["-w", "-c", "zsh", "-Fn"])
         .output()?;
     // lsof exits 1 when nothing matches; only a spawn failure or other codes are fatal.

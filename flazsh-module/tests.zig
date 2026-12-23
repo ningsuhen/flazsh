@@ -107,6 +107,37 @@ test "decodeFrame survives pseudo-random garbage" {
     }
 }
 
+test "decodeHint: F10 id and F11 fix, nothing for a short, malformed or oversize frame" {
+    const base = [_]Field{ fld("tok"), fld("0"), fld("0"), fld("1"), fld(""), fld("row\nprompt"), fld("0"), fld(""), fld(""), fld("") };
+    var full: [14]Field = undefined;
+    @memcpy(full[0..10], &base);
+    full[10] = fld("42");
+    full[11] = fld("git status");
+    full[12] = fld("1");
+    full[13] = fld("3");
+    const hint = f.decodeHint(&full);
+    try std.testing.expectEqual(@as(u64, 42), hint.id);
+    try std.testing.expectEqualStrings("git status", hint.fix);
+    // Text-only hint: id kept, empty fix. Pre-hint daemon (10 fields): none.
+    full[11] = fld("");
+    try std.testing.expectEqual(@as(u64, 42), f.decodeHint(&full).id);
+    try std.testing.expectEqual(@as(usize, 0), f.decodeHint(&full).fix.len);
+    try std.testing.expectEqual(@as(u64, 0), f.decodeHint(full[0..10]).id);
+    try std.testing.expectEqual(@as(u64, 0), f.decodeHint(full[0..13]).id);
+    // Bad id, id 0, control bytes, oversize fix.
+    full[11] = fld("ok");
+    full[10] = fld("x");
+    try std.testing.expectEqual(@as(u64, 0), f.decodeHint(&full).id);
+    full[10] = fld("0");
+    try std.testing.expectEqual(@as(u64, 0), f.decodeHint(&full).id);
+    full[10] = fld("42");
+    full[11] = fld("a\x1bb");
+    try std.testing.expectEqual(@as(u64, 0), f.decodeHint(&full).id);
+    const big: [513]u8 = @splat('x');
+    full[11] = fld(&big);
+    try std.testing.expectEqual(@as(u64, 0), f.decodeHint(&full).id);
+}
+
 test "elapsed-time math saturates when the monotonic clock reads zero" {
     const pending_since: u64 = 5000;
     const now: u64 = 0; // clock_gettime failure
@@ -154,6 +185,7 @@ test "terminationQueued sees only fatal signals, including across ring wrap-arou
 // a zsh entry point; these only let dyld bind the image (functions bind lazily).
 const Blob = [8192]u8;
 export var SHTTY: c_int = -1;
+export var zleactive: c_int = 0;
 export var colonarr_gsu: Blob align(16) = std.mem.zeroes(Blob);
 export var vararray_gsu: Blob align(16) = std.mem.zeroes(Blob);
 export var stdscalar_gsu: Blob align(16) = std.mem.zeroes(Blob);
@@ -178,4 +210,8 @@ test "backoffMs doubles to a 2 s cap, stays in the jitter band and spreads shell
         try seen.put(capped, {});
     }
     try std.testing.expect(seen.count() > 100);
+}
+
+test {
+    _ = @import("gate.zig");
 }

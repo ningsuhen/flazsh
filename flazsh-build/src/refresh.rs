@@ -11,7 +11,7 @@ use std::process::ExitCode;
 /// `EX_TEMPFAIL` (75) so its trigger can be retried, never blocking a watcher.
 pub fn run(config: &Path, store: &Path) -> Result<ExitCode> {
     fs::create_dir_all(store)?;
-    let store = fs::canonicalize(store)?;
+    let store = crate::canonical(store)?;
     let lock = File::options()
         .create(true)
         .truncate(false)
@@ -48,11 +48,11 @@ fn escape(text: &str) -> String {
 /// direct entries, not its whole tree), so a periodic run backstops deep edits.
 pub fn agent_plist(config: &Path, store: &Path) -> Result<ExitCode> {
     fs::create_dir_all(store)?;
-    let store = fs::canonicalize(store)?;
+    let store = crate::canonical(store)?;
     let contract = Contract::discover(config, &store)?
         .ok_or("agent-plist requires a dependency contract (.dependencies sidecar)")?;
     let executable = std::env::current_exe()?;
-    let config = fs::canonicalize(config)?;
+    let config = crate::canonical(config)?;
     let text = |path: &Path| -> Result<String> {
         Ok(escape(path.to_str().ok_or("paths must be valid UTF-8")?))
     };

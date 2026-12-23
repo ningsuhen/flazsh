@@ -10,6 +10,8 @@
 //! by sleeping. PTY tests are `#[ignore]` like their siblings:
 //!   cargo +1.97.1-aarch64-apple-darwin test -p flazsh --test hardening_startup \
 //!     -- --ignored --test-threads=1
+mod support;
+
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -24,7 +26,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEADLINE: Duration = Duration::from_secs(20);
+/// Load-tolerant wait deadline. Shell startup and vmmap under the loaded CI
+/// runner can run far slower than on an idle machine; a tight bound flaked.
+const DEADLINE: Duration = Duration::from_secs(60);
 
 /// Legacy rc fixture. `promptsubst` is on like the owner's real rc: the
 /// compiled flow must leave it on or `${_FLAZSH_PROMPT:-...}` prints literally.
@@ -109,9 +113,7 @@ impl Fixture {
     /// Full cutover flow. `tail` is appended to the installed `~/.zshrc` (after
     /// the candidate), like a user's trailing lines.
     fn new(name: &str) -> Self {
-        let dir = root()
-            .join(".tmp")
-            .join(format!("hardening-{name}-{}", std::process::id()));
+        let dir = support::scratch_root().join(format!("hardening-{name}-{}", std::process::id()));
         if dir.exists() {
             let _ = Command::new("/bin/chmod")
                 .args(["-R", "u+w"])
@@ -147,7 +149,7 @@ impl Fixture {
         );
         fs::write(home.join(".zshrc"), &legacy).unwrap();
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let socket_dir = root().join(".tmp").join(format!(
+        let socket_dir = support::scratch_root().join(format!(
             "k{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -155,6 +157,7 @@ impl Fixture {
         let _ = fs::remove_dir_all(&socket_dir);
         fs::create_dir_all(&socket_dir).unwrap();
         let fixture = Self {
+            // SAFETY: getuid has no preconditions and cannot fail.
             socket: socket_dir.join(format!("flazsh-{}.sock", unsafe { libc::getuid() })),
             socket_dir,
             ready: dir.join("ready"),
@@ -270,11 +273,24 @@ impl Fixture {
     /// Sandboxed arm64 interactive zsh with the fixture environment. `zdotdir`
     /// None reads the installed `~/.zshrc`.
     fn command(&self, zdotdir: Option<&Path>, socket: &Path) -> Command {
-        let mut command = Command::new("/usr/bin/sandbox-exec");
+        // macOS: sandboxed arm64 zsh. Elsewhere (the Linux CI fork-count job) there is no
+        // sandbox-exec or arch: run zsh directly; HOME is the fixture's private directory.
+        let mut command = if cfg!(target_os = "macos") {
+            let mut sandboxed = Command::new("/usr/bin/sandbox-exec");
+            sandboxed.arg("-f").arg(self.policy()).args([
+                "/usr/bin/arch",
+                "-arm64",
+                "/bin/zsh",
+                "-d",
+                "-i",
+            ]);
+            sandboxed
+        } else {
+            let mut plain = Command::new("zsh");
+            plain.args(["-d", "-i"]);
+            plain
+        };
         command
-            .arg("-f")
-            .arg(self.policy())
-            .args(["/usr/bin/arch", "-arm64", "/bin/zsh", "-d", "-i"])
             .current_dir(self.home.join("work"))
             .env("HOME", &self.home)
             .env("TERM", "xterm-256color")
@@ -300,6 +316,7 @@ impl Fixture {
             "FLAZSH_LEGACY_ZSHRC",
             "FLAZSH_HISTORY_ENABLED",
             "FLAZSH_DIRECTORIES_ENABLED",
+            "FLAZSH_COMPLETION_ENABLED",
             "FLAZSH_ENV_ENABLED",
             "FLAZSH_CTL",
             "HISTDB_RS_CLIENT",
@@ -360,11 +377,7 @@ impl Fixture {
                 .spawn()
                 .unwrap(),
         );
-        let deadline = Instant::now() + DEADLINE;
-        while !self.socket.exists() {
-            assert!(Instant::now() < deadline, "daemon socket never appeared");
-            std::thread::sleep(Duration::from_millis(5)); // poll, bounded by deadline
-        }
+        support::wait_for_listener(&self.socket, DEADLINE);
         daemon
     }
 }
@@ -426,7 +439,9 @@ impl Pty {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
         assert_eq!(
+            // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -439,11 +454,14 @@ impl Pty {
             0
         );
         for descriptor in [master, slave] {
+            // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
             assert_eq!(
+                // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
                 unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) },
                 0
             );
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         let slave = unsafe { File::from_raw_fd(slave) };
         let _ = fs::remove_file(&fixture.ready);
         let mut command = fixture.command(None, socket);
@@ -454,6 +472,7 @@ impl Pty {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
+        // SAFETY: the pre_exec closure calls only async-signal-safe functions (setsid, ioctl) and allocates nothing.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
@@ -462,8 +481,10 @@ impl Pty {
                 Ok(())
             });
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         let mut pty = Self {
             child: command.spawn().unwrap(),
+            // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
             master: Some(unsafe { File::from_raw_fd(master) }),
             output: vec![],
             commands: 0,
@@ -481,6 +502,7 @@ impl Pty {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: the pointer is to one live, initialised pollfd and nfds is 1.
         if unsafe { libc::poll(&mut poll, 1, 10) } > 0 {
             let mut bytes = [0u8; 16384];
             if let Ok(length) = self.master.as_mut().unwrap().read(&mut bytes) {
@@ -534,11 +556,11 @@ impl Pty {
             quote(&out),
             quote(&done)
         );
-        self.master
-            .as_mut()
-            .unwrap()
-            .write_all(typed.as_bytes())
-            .unwrap();
+        // Written from a thread while the loop below reads. A terminal buffers about 1 KiB each
+        // way on macOS: a longer line written first leaves zsh blocked echoing it and us blocked
+        // writing it.
+        let mut input = self.master.as_ref().unwrap().try_clone().unwrap();
+        let writer = std::thread::spawn(move || input.write_all(typed.as_bytes()));
         let deadline = Instant::now() + DEADLINE;
         while !done.exists() {
             self.pump();
@@ -548,6 +570,7 @@ impl Pty {
                 self.tail()
             );
         }
+        writer.join().unwrap().unwrap();
         self.wait_ready(seen);
         let status = fs::read_to_string(&done).unwrap().trim().parse().unwrap();
         (status, fs::read_to_string(&out).unwrap_or_default())
@@ -790,10 +813,14 @@ fn rm_mv_stat_stay_external_and_only_mkdir_becomes_builtin() {
         "init.zsh loads only zsh/files b:mkdir"
     );
     assert_eq!(got["statmod"], "0", "zsh/stat must not be loaded");
-    assert_eq!(got["path:rm"], "/bin/rm");
     // Every builtin beyond the legacy shell's is accounted for: mkdir, the
     // flazsh module and the zsh/system + zsh/datetime helpers init.zsh loads.
-    let legacy = pairs(&fx.run_legacy("print -r -- builtins=${(j: :)${(ok)builtins}}"));
+    let legacy = pairs(&fx.run_legacy(
+        "print -r -- builtins=${(j: :)${(ok)builtins}}; print -r -- path:rm=$(whence -p rm)",
+    ));
+    // The same system rm as the legacy shell's; a merged-/usr Linux finds it in /usr/bin first.
+    assert_eq!(got["path:rm"], legacy["path:rm"]);
+    assert!(got["path:rm"].ends_with("/bin/rm"), "{got:?}");
     let ours: Vec<&str> = got["builtins"].split(' ').collect();
     let theirs: Vec<&str> = legacy["builtins"].split(' ').collect();
     let expected = [
@@ -1006,11 +1033,10 @@ fn measure_forks(fx: &Fixture, socket: &Path) -> Trace {
 #[test]
 #[ignore = "requires built flazsh.so; real PTY, xtrace pid accounting"]
 fn startup_and_prompt_fork_counts_stay_under_ceiling() {
-    // Measured on the fixture profile (xtrace-visible forks): startup 0, one
-    // prompt cycle 0, both with and without a daemon. The ceiling is a hair
-    // above so any new `$(...)`/external on the startup or prompt path trips it.
-    const STARTUP_CEILING: usize = 2;
-    const PROMPT_CEILING: usize = 2;
+    // Zero forks, with and without a daemon, so one new `$(...)` or external on
+    // the startup or prompt path trips it (xtrace-visible forks).
+    const STARTUP_CEILING: usize = 0;
+    const PROMPT_CEILING: usize = 0;
     for daemon in [true, false] {
         let fx = Fixture::new(if daemon { "forks-up" } else { "forks-down" });
         let _daemon = daemon.then(|| fx.spawn_daemon());
@@ -1024,16 +1050,14 @@ fn startup_and_prompt_fork_counts_stay_under_ceiling() {
             "FORKS daemon={daemon} startup={} prompt_cycle={} externals={:?}",
             trace.startup_forks, trace.prompt_forks, trace.externals
         );
-        assert!(
-            trace.startup_forks <= STARTUP_CEILING,
-            "daemon={daemon} startup forks {} > {STARTUP_CEILING}: {:?}",
-            trace.startup_forks,
+        assert_eq!(
+            trace.startup_forks, STARTUP_CEILING,
+            "daemon={daemon} startup forks: {:?}",
             trace.externals
         );
-        assert!(
-            trace.prompt_forks <= PROMPT_CEILING,
-            "daemon={daemon} prompt forks {} > {PROMPT_CEILING}: {:?}",
-            trace.prompt_forks,
+        assert_eq!(
+            trace.prompt_forks, PROMPT_CEILING,
+            "daemon={daemon} prompt forks: {:?}",
             trace.externals
         );
     }
@@ -1090,7 +1114,7 @@ struct Launch<'a> {
 impl GuardShell {
     fn start(name: &str, launch: &Launch) -> Self {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = root().join(".tmp").join(format!(
+        let dir = support::scratch_root().join(format!(
             "alloc-{name}-{}-{}",
             std::process::id(),
             N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1114,7 +1138,9 @@ impl GuardShell {
         let dir = dir.canonicalize().unwrap();
 
         let (mut master, mut slave) = (-1, -1);
+        // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
         assert_eq!(
+            // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -1127,8 +1153,10 @@ impl GuardShell {
             0
         );
         for descriptor in [master, slave] {
+            // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
             unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) };
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         let slave = unsafe { File::from_raw_fd(slave) };
         let mut command = Command::new("/bin/zsh");
         if let Some(argv0) = launch.argv0 {
@@ -1158,6 +1186,7 @@ impl GuardShell {
         for (name, value) in launch.env {
             command.env(name, value);
         }
+        // SAFETY: the pre_exec closure calls only async-signal-safe functions (setsid, ioctl) and allocates nothing.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 || libc::ioctl(1, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
@@ -1166,8 +1195,10 @@ impl GuardShell {
                 Ok(())
             });
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         Self {
             child: command.spawn().unwrap(),
+            // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
             master: Some(unsafe { File::from_raw_fd(master) }),
             dir,
         }
@@ -1182,6 +1213,7 @@ impl GuardShell {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: the pointer is to one live, initialised pollfd and nfds is 1.
             if unsafe { libc::poll(&mut poll, 1, 20) } > 0 {
                 let mut bytes = [0u8; 4096];
                 let _ = self.master.as_mut().unwrap().read(&mut bytes);
@@ -1218,13 +1250,30 @@ impl GuardShell {
             .collect()
     }
 
-    /// True when vmmap shows the nano zone (the default allocator).
+    /// True when vmmap shows the nano zone (the default allocator). vmmap under load can fail or
+    /// print nothing for a live process; an empty answer read as "no nano zone" made the baseline
+    /// check flaky (F33) and would also pass the lean-allocator check by accident. So only a
+    /// complete summary (the REGION TYPE table) counts, retried until the deadline.
     fn has_nano_zone(&self) -> bool {
-        let out = Command::new("/usr/bin/vmmap")
-            .args(["-summary", &self.child.id().to_string()])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).contains("MALLOC_NANO")
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let out = Command::new("/usr/bin/vmmap")
+                .args(["-summary", &self.child.id().to_string()])
+                .output()
+                .unwrap();
+            let summary = String::from_utf8_lossy(&out.stdout);
+            if summary.contains("REGION TYPE") {
+                // Older macOS names the region MALLOC_NANO; current releases print "Malloc Nano metadata".
+                return summary.contains("MALLOC_NANO") || summary.contains("Malloc Nano");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "vmmap gave no summary for pid {}: {}",
+                self.child.id(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn type_line(&mut self, line: &str) {
@@ -1250,6 +1299,10 @@ fn same_shape(state: &[String]) -> Vec<String> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "the allocator guard is macOS-only (MallocNanoZone re-exec, vmmap)"
+)]
 fn guard_reproduces_each_invocation_exactly_and_runs_on_the_lean_allocator() {
     let cases: [(&str, Option<&str>, &[&str]); 4] = [
         ("login-flag", None, &["-l"]),
@@ -1310,6 +1363,10 @@ fn guard_reproduces_each_invocation_exactly_and_runs_on_the_lean_allocator() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "the allocator guard is macOS-only (MallocNanoZone re-exec, vmmap)"
+)]
 fn guard_skips_when_the_invocation_is_not_a_plain_interactive_start() {
     let mut cases: Vec<(&str, Launch)> = vec![
         (
@@ -1367,6 +1424,10 @@ fn guard_skips_when_the_invocation_is_not_a_plain_interactive_start() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "the allocator guard is macOS-only (MallocNanoZone re-exec, vmmap)"
+)]
 fn children_of_the_final_shell_do_not_inherit_the_variable() {
     let mut shell = GuardShell::start(
         "child-env",
@@ -1378,9 +1439,15 @@ fn children_of_the_final_shell_do_not_inherit_the_variable() {
     shell.ready();
     assert_eq!(shell.runs().len(), 2);
     let out = shell.dir.join("child-env");
-    shell.type_line(&format!("/usr/bin/env >| '{}'", out.display()));
+    // Write then rename, so the file appears only once `env` has finished.
+    let partial = shell.dir.join("child-env.partial");
+    shell.type_line(&format!(
+        "/usr/bin/env >| '{}' && mv '{}' '{}'",
+        partial.display(),
+        partial.display(),
+        out.display()
+    ));
     shell.wait("child output", |_| out.exists());
-    std::thread::sleep(Duration::from_millis(100));
     let env = fs::read_to_string(&out).unwrap();
     assert!(env.contains("HOME="), "child ran: {env}");
     assert!(
@@ -1404,9 +1471,15 @@ fn marker_alone_stops_a_reexec_loop_and_reaches_no_child() {
     shell.ready();
     assert_eq!(shell.runs().len(), 1, "{:?}", shell.runs());
     let out = shell.dir.join("child-env");
-    shell.type_line(&format!("/usr/bin/env >| '{}'", out.display()));
+    // Write then rename, so the file appears only once `env` has finished.
+    let partial = shell.dir.join("child-env.partial");
+    shell.type_line(&format!(
+        "/usr/bin/env >| '{}' && mv '{}' '{}'",
+        partial.display(),
+        partial.display(),
+        out.display()
+    ));
     shell.wait("child output", |_| out.exists());
-    std::thread::sleep(Duration::from_millis(100));
     let env = fs::read_to_string(&out).unwrap();
     assert!(env.contains("HOME="), "child ran: {env}");
     assert!(

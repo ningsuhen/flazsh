@@ -302,6 +302,10 @@ impl Client {
         Ok(latency)
     }
     pub async fn edit(&mut self, cwd: &str, prefix: &str) -> Result<Duration> {
+        Ok(self.edit_spans(cwd, prefix).await?.0)
+    }
+    /// EDIT, also returning the reply's F6 highlight spans.
+    pub async fn edit_spans(&mut self, cwd: &str, prefix: &str) -> Result<(Duration, Vec<u8>)> {
         self.editor += 1;
         let cursor = prefix.chars().count().to_string();
         let (frame, latency) = self
@@ -317,7 +321,7 @@ impl Client {
                 && frame.field_str(4) == Some(self.editor.to_string().as_str()),
             "invalid edit result"
         );
-        Ok(latency)
+        Ok((latency, frame.fields[6].clone()))
     }
     pub async fn context(&mut self, cwd: &str, mode: &str) -> Result<Duration> {
         let (frame, latency) = match mode {

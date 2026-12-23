@@ -70,6 +70,7 @@ unsafe fn input<'a, T>(pointer: *const T, count: usize) -> &'a [T] {
     if count == 0 {
         &[]
     } else {
+        // SAFETY: Caller contract (`# Safety` on `input`): a nonempty `pointer` is valid for `count` reads of `T`.
         unsafe { slice::from_raw_parts(pointer, count) }
     }
 }
@@ -77,6 +78,7 @@ unsafe fn output<'a>(pointer: *mut u8, count: usize) -> &'a mut [u8] {
     if count == 0 {
         &mut []
     } else {
+        // SAFETY: Caller contract (`# Safety` on `output`): a nonempty `pointer` is valid for `count` writes and unaliased.
         unsafe { slice::from_raw_parts_mut(pointer, count) }
     }
 }
@@ -101,7 +103,9 @@ pub unsafe extern "C" fn flazsh_core_decimal(
             return Err(Status::Limit);
         }
         disjoint(&[Region::of(bytes, len)?, Region::of(value, 1)?])?;
+        // SAFETY: `Region::of` and `disjoint` above verified non-null, aligned, non-overlapping spans; the C caller guarantees `bytes` is readable for `len`.
         let parsed = codec::decimal(unsafe { input(bytes, len) })?;
+        // SAFETY: `value` was checked non-null, aligned and disjoint from `bytes`; the caller guarantees it is writable.
         unsafe { ptr::write(value, parsed) };
         Ok(())
     })())
@@ -121,6 +125,7 @@ pub unsafe extern "C" fn flazsh_core_frame_decode(
             return Err(Status::Limit);
         }
         disjoint(&[Region::of(bytes, len)?, Region::of(frame, 1)?])?;
+        // SAFETY: `Region::of` and `disjoint` above verified non-null, aligned, non-overlapping spans; the C caller guarantees `bytes` is readable for `len`.
         let view = codec::decode(unsafe { input(bytes, len) })?;
         let mut result = FlazshFrame {
             request: view.request(),
@@ -143,6 +148,7 @@ pub unsafe extern "C" fn flazsh_core_frame_decode(
                 len: field.len(),
             };
         }
+        // SAFETY: `frame` was checked non-null, aligned and disjoint from `bytes`; the caller guarantees it is a writable `FlazshFrame`.
         unsafe { ptr::write(frame, result) };
         Ok(())
     })())
@@ -177,6 +183,7 @@ pub unsafe extern "C" fn flazsh_core_frame_encode(
         if target.overlaps(op) || metadata.overlaps(op) {
             return Err(Status::BadArgument);
         }
+        // SAFETY: `fields` was checked aligned and non-null when `count > 0` and is disjoint from both outputs; the caller guarantees initialized descriptors.
         let fields = unsafe { input(fields, count) };
         // Validate every input before constructing mutable output or writing any
         // bytes. Inputs may alias each other, but never either mutable output.
@@ -191,13 +198,17 @@ pub unsafe extern "C" fn flazsh_core_frame_encode(
         }
         let mut views: [&[u8]; codec::FIELD_LIMIT] = [&[]; codec::FIELD_LIMIT];
         for (view, field) in views.iter_mut().zip(fields) {
+            // SAFETY: Each `field` span was bounds/alignment checked above and shown disjoint from both mutable outputs; the caller guarantees it is readable.
             *view = unsafe { input(field.data.cast(), field.len) };
         }
         let fields = views.get(..count).ok_or(Status::Limit)?;
+        // SAFETY: The `operation` span was checked by `Region::of` and is disjoint from both outputs; the caller guarantees it is readable.
         let operation = unsafe { input(operation.data.cast(), operation.len) };
+        // SAFETY: `bytes` was checked non-null, aligned and disjoint from every input, so the unique `&mut` aliases nothing; the caller guarantees `capacity` writable bytes.
         let encoded = codec::encode(request, operation, fields, unsafe {
             output(bytes, capacity)
         })?;
+        // SAFETY: `written` was checked non-null, aligned and disjoint from all inputs; the caller guarantees it is writable.
         unsafe { ptr::write(written, encoded) };
         Ok(())
     })())
@@ -210,6 +221,7 @@ pub unsafe extern "C" fn flazsh_core_netstring_size(length: usize, size: *mut us
     status((|| {
         Region::of(size, 1)?;
         let value = codec::netstring_size(length)?;
+        // SAFETY: `size` was checked non-null and aligned by `Region::of`; the caller guarantees it is writable.
         unsafe { ptr::write(size, value) };
         Ok(())
     })())
@@ -235,12 +247,15 @@ pub unsafe extern "C" fn flazsh_core_netstring_encode(
             Region::of(bytes, capacity)?,
             Region::of(offset, 1)?,
         ])?;
+        // SAFETY: `offset` was checked non-null, aligned and disjoint; the caller guarantees it is initialized.
         let start = unsafe { ptr::read(offset) };
+        // SAFETY: `disjoint` verified `value`, `bytes` and `offset` do not overlap; the caller guarantees `value` is readable, `bytes` writable for `capacity`.
         let end = codec::netstring_encode(
             unsafe { input(value.data.cast(), value.len) },
             unsafe { output(bytes, capacity) },
             start,
         )?;
+        // SAFETY: `offset` is valid, aligned, writable and disjoint from the buffers (checked above).
         unsafe { ptr::write(offset, end) };
         Ok(())
     })())
@@ -264,12 +279,15 @@ pub unsafe extern "C" fn flazsh_core_span_copy(
             Region::of(bytes, capacity)?,
             Region::of(offset, 1)?,
         ])?;
+        // SAFETY: `offset` was checked non-null, aligned and disjoint; the caller guarantees it is initialized.
         let start = unsafe { ptr::read(offset) };
+        // SAFETY: `disjoint` verified `value`, `bytes` and `offset` do not overlap; the caller guarantees `value` is readable, `bytes` writable for `capacity`.
         let end = codec::span_copy(
             unsafe { input(value.data.cast(), value.len) },
             unsafe { output(bytes, capacity) },
             start,
         )?;
+        // SAFETY: `offset` is valid, aligned, writable and disjoint from the buffers (checked above).
         unsafe { ptr::write(offset, end) };
         Ok(())
     })())
@@ -291,8 +309,11 @@ pub unsafe extern "C" fn flazsh_core_buffer_consume(
             return Err(Status::Limit);
         }
         disjoint(&[Region::of(bytes, capacity)?, Region::of(length, 1)?])?;
+        // SAFETY: `length` was checked non-null, aligned and disjoint from `bytes`; the caller guarantees it is initialized.
         let used = unsafe { ptr::read(length) };
+        // SAFETY: `bytes` was checked non-null, aligned and disjoint from `length`; the caller guarantees `capacity` writable bytes, so the unique `&mut` aliases nothing.
         let remaining = codec::buffer_consume(unsafe { output(bytes, capacity) }, used, consumed)?;
+        // SAFETY: `length` is valid, aligned, writable and disjoint from `bytes` (checked above).
         unsafe { ptr::write(length, remaining) };
         Ok(())
     })())
@@ -316,9 +337,12 @@ pub unsafe extern "C" fn flazsh_core_netstring_take(
             Region::of(offset, 1)?,
             Region::of(field, 1)?,
         ])?;
+        // SAFETY: `offset` was checked non-null, aligned and disjoint; the caller guarantees it is initialized.
         let start = unsafe { ptr::read(offset) };
+        // SAFETY: `bytes.data` span was checked by `Region::of`/`disjoint`; the caller guarantees it is readable for `bytes.len`.
         let (value, end) =
             codec::netstring_take(unsafe { input(bytes.data.cast(), bytes.len) }, start)?;
+        // SAFETY: `field` and `offset` were checked non-null, aligned and disjoint from each other and the input; the caller guarantees both are writable.
         unsafe {
             ptr::write(
                 field,

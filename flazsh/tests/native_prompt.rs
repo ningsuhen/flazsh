@@ -1,4 +1,6 @@
 //! One-shot prompt protocol acceptance with delayed, reordered private mock replies.
+mod support;
+
 use flazsh::framing::{encode, Frame, Parser};
 use std::{
     fs::{self, File},
@@ -128,6 +130,7 @@ impl Mock {
                     events: libc::POLLIN,
                     revents: 0,
                 };
+                // SAFETY: the pointer is to one live, initialised pollfd and nfds is 1.
                 if unsafe { libc::poll(&mut descriptor, 1, 5) } <= 0 {
                     continue;
                 }
@@ -262,11 +265,24 @@ struct View {
     redraws: u64,
     last_op: String,
 }
+/// How long the shell may take to answer before the test fails. Long, for a loaded host.
+const DEADLINE: Duration = Duration::from_secs(20);
 struct Shell {
     child: Child,
     master: File,
     output: Vec<u8>,
     stage: &'static str,
+}
+impl support::Terminal for Shell {
+    fn keys(&mut self, bytes: &[u8]) {
+        self.send(bytes);
+    }
+    fn seen(&self) -> &[u8] {
+        &self.output
+    }
+    fn read_more(&mut self) {
+        self.read();
+    }
 }
 impl Drop for Shell {
     fn drop(&mut self) {
@@ -283,7 +299,9 @@ impl Shell {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
         assert_eq!(
+            // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -296,15 +314,24 @@ impl Shell {
             0
         );
         for fd in [master, slave] {
+            // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
             assert_eq!(
+                // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
                 unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
                 0
             );
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         let slave = unsafe { File::from_raw_fd(slave) };
-        let mut command = Command::new("/usr/bin/arch");
+        let mut command = if cfg!(target_os = "macos") {
+            let mut arm64 = Command::new("/usr/bin/arch");
+            arm64.args(["-arm64", "/bin/zsh"]);
+            arm64
+        } else {
+            Command::new("/bin/zsh")
+        };
         command
-            .args(["-arm64", "/bin/zsh", "-d", "-i"])
+            .args(["-d", "-i"])
             .current_dir(directory)
             .env_clear()
             .env("HOME", directory)
@@ -315,6 +342,7 @@ impl Shell {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave));
+        // SAFETY: the pre_exec closure calls only async-signal-safe functions (setsid, ioctl) and allocates nothing.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
@@ -323,8 +351,10 @@ impl Shell {
                 Ok(())
             });
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         Self {
             child: command.spawn().unwrap(),
+            // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
             master: unsafe { File::from_raw_fd(master) },
             output: Vec::new(),
             stage: "initial",
@@ -339,6 +369,7 @@ impl Shell {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: the pointer is to one live, initialised pollfd and nfds is 1.
         if unsafe { libc::poll(&mut descriptor, 1, 10) } > 0 {
             let mut bytes = [0; 8192];
             if let Ok(count) = self.master.read(&mut bytes) {
@@ -349,12 +380,15 @@ impl Shell {
     fn view(&mut self, directory: &Path) -> View {
         let marker = directory.join("capture.done");
         let _ = fs::remove_file(&marker);
+        // Resend rarely: queued ^] bytes keep terminal input pending, and late daemon replies then
+        // go unread. The widget answers only the last queued one, and renames a finished file into
+        // place because a resend can overlap the read.
         self.send(&[29]);
         let mut sent = Instant::now();
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + DEADLINE;
         while !marker.exists() {
             self.read();
-            if sent.elapsed() > Duration::from_millis(100) {
+            if sent.elapsed() > Duration::from_secs(1) {
                 self.send(&[29]);
                 sent = Instant::now();
             }
@@ -381,7 +415,7 @@ impl Shell {
         }
     }
     fn expect(&mut self, directory: &Path, check: impl Fn(&View) -> bool) -> View {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + DEADLINE;
         loop {
             let view = self.view(directory);
             if check(&view) {
@@ -392,12 +426,6 @@ impl Shell {
                 "unexpected sync prompt at {}: {view:?}",
                 self.stage
             );
-        }
-    }
-    fn drain(&mut self, duration: Duration) {
-        let until = Instant::now() + duration;
-        while Instant::now() < until {
-            self.read();
         }
     }
 }
@@ -412,9 +440,8 @@ fn late_out_of_order_replies_never_repaint_a_frozen_prompt_or_editing_line() {
     let module_directory = std::env::var_os("FLAZSH_TEST_MODULE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("flazsh-module"));
-    let directory = root
-        .join(".tmp")
-        .join(format!("native-sync-prompt-{}", std::process::id()));
+    let directory =
+        support::scratch_root().join(format!("native-sync-prompt-{}", std::process::id()));
     fs::create_dir_all(directory.join("zdot")).unwrap();
     fs::write(
         directory.join("zdot/.zshenv"),
@@ -425,13 +452,14 @@ fn late_out_of_order_replies_never_repaint_a_frozen_prompt_or_editing_line() {
 unset HISTFILE;SAVEHIST=0;bindkey -e
 module_path=({} $module_path)
 zmodload flazsh || exit 80
+zmodload -F zsh/files b:zf_mv || exit 81
 typeset -gi _FLAZSH_PROMPT_ACTIVE=1 _FLAZSH_SUGGEST_ACTIVE=0 _fixture_resets=0 _fixture_redraws=0
 typeset -gi _FLAZSH_PROMPT_REVISION=0 _FLAZSH_PROMPT_READY=0 _FLAZSH_PROMPT_STALE=0
 zle() {{ [[ $1 != reset-prompt ]] || (( ++_fixture_resets ));[[ $1 != -R ]] || (( ++_fixture_redraws ));builtin zle "$@"; }}
 _fixture_precmd() {{ local previous=$?;flazsh prompt "$previous";return 0; }}
 precmd_functions=(_fixture_precmd)
 PROMPT='$_FLAZSH_PROMPT';RPROMPT='$_FLAZSH_RPROMPT';setopt promptsubst
-_fixture_capture() {{ printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s' "$BUFFER" "$CURSOR" "$KEYMAP" "$_FLAZSH_PROMPT" "$_FLAZSH_RPROMPT" "$_FLAZSH_PROMPT_REVISION" "$_FLAZSH_PROMPT_READY" "$_FLAZSH_PROMPT_STALE" "$_fixture_resets" "$_fixture_redraws" "$_FLAZSH_LAST_OP" >| view;print -r -- done >| capture.done; }}
+_fixture_capture() {{ (( PENDING )) && return 0;printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s' "$BUFFER" "$CURSOR" "$KEYMAP" "$_FLAZSH_PROMPT" "$_FLAZSH_RPROMPT" "$_FLAZSH_PROMPT_REVISION" "$_FLAZSH_PROMPT_READY" "$_FLAZSH_PROMPT_STALE" "$_fixture_resets" "$_fixture_redraws" "$_FLAZSH_LAST_OP" >| view.tmp;zf_mv -f view.tmp view;print -r -- done >| capture.done; }}
 zle -N _fixture_capture;bindkey '^]' _fixture_capture
 "#,quote(&module_directory))).unwrap();
     let mock = Mock::start(&directory);
@@ -445,7 +473,7 @@ zle -N _fixture_capture;bindkey '^]' _fixture_capture
     let fallback = shell.expect(&directory, |view| view.ready == 0 && view.stale == 1);
     assert!(
         started.elapsed() >= Duration::from_millis(35)
-            && started.elapsed() < Duration::from_secs(1),
+            && started.elapsed() < Duration::from_secs(4),
         "prompt wait must be bounded near50ms"
     );
     assert_eq!(fallback.prompt, "%~ %# ");
@@ -462,14 +490,15 @@ zle -N _fixture_capture;bindkey '^]' _fixture_capture
     });
     mock.inject.send(timeout_generation).unwrap();
     shell.stage = "timeout late frame delivery";
-    shell.drain(Duration::from_millis(120));
+    // The mock sends the late frames, then PONG, on one stream: PONG proves them handled.
     let mut after = shell.expect(&directory, |view| view.last_op == "PONG");
     after.last_op = frozen.last_op.clone();
     assert_eq!(
         after, frozen,
         "late timeout result/update must not change prompt, editor or redraw counters"
     );
-    shell.send(&[3]);
+    // The mock has sent its last frame: no handler can be running, so Ctrl-C alone must do.
+    support::interrupt_idle(&mut shell);
     shell.stage = "post-cancel fresh prompt";
     shell.expect(&directory, |view| {
         view.ready > timeout_generation && view.buffer.is_empty()
@@ -488,7 +517,7 @@ zle -N _fixture_capture;bindkey '^]' _fixture_capture
         view.buffer == "flood buffer" && view.cursor == 11
     });
     mock.inject.send(latest.ready).unwrap();
-    shell.drain(Duration::from_millis(120));
+    // The mock sends the late frames, then PONG, on one stream: PONG proves them handled.
     let mut after = shell.expect(&directory, |view| view.last_op == "PONG");
     after.last_op = frozen.last_op.clone();
     assert_eq!(

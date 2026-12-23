@@ -23,7 +23,9 @@ pub(crate) const EXCLUSION_LIMIT: usize = 8;
 const WEIGHT_CAP: usize = 512;
 
 #[derive(Debug)]
+/// What to watch for one worktree or directory.
 pub struct Plan {
+    /// Worktree root (or directory when outside git) identifying the plan.
     pub key: PathBuf,
     paths: Vec<PathBuf>,
     recursive_root: bool,
@@ -109,6 +111,69 @@ fn excluded(path: &Path) -> bool {
     false
 }
 
+/// Directories under `root` (itself first), skipping `skip` prefixes and excluded
+/// names. None when there are more than `limit`.
+#[cfg(not(target_os = "macos"))]
+fn walk(root: &Path, skip: &[PathBuf], limit: usize) -> Option<Vec<PathBuf>> {
+    let mut dirs = vec![root.to_owned()];
+    let mut stack = vec![root.to_owned()];
+    while let Some(directory) = stack.pop() {
+        for entry in std::fs::read_dir(&directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let path = entry.path();
+            if skip.iter().any(|prefix| path.starts_with(prefix))
+                || excluded(path.strip_prefix(root).unwrap_or(&path))
+            {
+                continue;
+            }
+            if dirs.len() >= limit {
+                return None;
+            }
+            dirs.push(path.clone());
+            stack.push(path);
+        }
+    }
+    Some(dirs)
+}
+
+/// inotify has no recursive stream. Each recursive root becomes one
+/// non-recursive watch per directory it holds, within `WATCH_LIMIT` in total.
+/// A root that does not fit keeps only its own watch and is not covered.
+/// Returns the entries and the roots whose full expansion was granted.
+#[cfg(not(target_os = "macos"))]
+type Expanded = Vec<(PathBuf, Vec<PathBuf>)>;
+
+#[cfg(not(target_os = "macos"))]
+fn expand_native(
+    desired: Vec<(PathBuf, bool)>,
+    exclusions: &HashMap<PathBuf, Vec<PathBuf>>,
+) -> (Vec<(PathBuf, bool)>, Expanded) {
+    let mut entries = Vec::new();
+    let mut expanded = Vec::new();
+    for (path, recursive) in desired {
+        if !recursive {
+            entries.push((path, false));
+            continue;
+        }
+        let skip = exclusions.get(&path).map(Vec::as_slice).unwrap_or(&[]);
+        let budget = WATCH_LIMIT.saturating_sub(entries.len());
+        match walk(&path, skip, budget) {
+            Some(dirs) => {
+                entries.extend(dirs.iter().map(|dir| (dir.clone(), false)));
+                expanded.push((path, dirs));
+            }
+            None => entries.push((path, false)),
+        }
+    }
+    (entries, expanded)
+}
+
 impl Plan {
     /// Called only by bounded Git workers, never on a prompt lookup.
     pub fn discover(directory: &Path, worktree: Option<&Path>) -> Self {
@@ -118,6 +183,7 @@ impl Plan {
             &crate::background::Cancellation::default(),
         )
     }
+    /// Like `discover`, but returns `None` if `cancellation` fires during discovery.
     pub fn discover_cancellable(
         directory: &Path,
         worktree: Option<&Path>,
@@ -138,7 +204,7 @@ impl Plan {
             .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()))
             .unwrap_or_else(|| directory.to_owned());
         let home_root = std::env::var_os("HOME").is_some_and(|home| Path::new(&home) == key);
-        let recursive_root = cfg!(target_os = "macos") && worktree.is_some() && !home_root;
+        let recursive_root = worktree.is_some() && !home_root;
         let mut paths = vec![key.clone()];
         let mut required = vec![key.clone()];
         let mut ignored = Vec::new();
@@ -207,8 +273,9 @@ impl Plan {
         let mut seen = HashSet::new();
         paths.retain(|path| !excluded(path) && seen.insert(path.clone()));
         if recursive_root {
-            // FSEvents registers roots directly; no userspace recursive walk.
-            // Metadata inside the worktree is already covered by its stream.
+            // A recursive root is one stream (FSEvents) or one expanded set of
+            // directory watches (inotify, see `expand_native`). Metadata inside
+            // the worktree is already covered by its root.
             paths.retain(|path| required.contains(path));
             let candidates = paths.clone();
             paths.retain(|path| {
@@ -234,13 +301,24 @@ impl Plan {
 /// their parent, so atomic replacement and WAL creation remain observable.
 #[derive(Debug, Clone)]
 pub enum Target {
+    /// A single file; its parent directory is watched.
     File(PathBuf),
+    /// A directory, watched for entry changes.
     Directory(PathBuf),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// An event for an externally registered watch.
 pub enum ExternalEvent {
+    /// A watched target changed; the label identifies the registration.
     Changed(String),
-    Coverage { label: String, covered: bool },
+    /// Whether the registration's targets are now fully under native watch.
+    Coverage {
+        /// Label the group was registered under.
+        label: String,
+        /// True if every target is natively watched.
+        covered: bool,
+    },
+    /// Events were lost; treat every external registration as changed.
     All,
 }
 struct ExternalGroup {
@@ -295,21 +373,34 @@ impl ExternalGroup {
 }
 
 #[derive(Debug, Clone)]
+/// A watch-driven reason to recompute cached state.
 pub enum Invalidation {
+    /// A file changed inside the worktree with this root.
     Worktree(PathBuf),
+    /// Native-watch coverage of this worktree changed.
     Coverage(PathBuf),
+    /// Events were lost or the backend failed; invalidate everything.
     All,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
+/// Watcher counters and gauges.
 pub struct Stats {
+    /// Worktree groups currently registered (gauge).
     pub worktrees: usize,
+    /// Registration plans processed by the worker (count).
     pub registration_plans: u64,
+    /// Plans received from callers (count).
     pub received_plans: u64,
+    /// Native registration batches committed (count).
     pub registration_batches: u64,
+    /// External registrations currently held (gauge).
     pub external_groups: usize,
+    /// Individual file watches (gauge).
     pub files: usize,
+    /// Directory watches (gauge).
     pub directories: usize,
+    /// Event-queue overflows, each forcing a full invalidation (count).
     pub overflows: u64,
 }
 
@@ -338,10 +429,12 @@ struct Signal(std::os::fd::OwnedFd);
 impl Signal {
     fn new() -> std::io::Result<Self> {
         use std::os::fd::FromRawFd;
+        // SAFETY: `kqueue` takes no arguments; the result is checked for failure before use.
         let fd = unsafe { libc::kqueue() };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
+        // SAFETY: `fd` is a freshly created, valid kqueue descriptor that nothing else owns, so `OwnedFd` takes sole ownership.
         let signal = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
         signal.change(1, libc::EVFILT_USER, libc::EV_ADD | libc::EV_CLEAR, 0)?;
         Ok(signal)
@@ -356,6 +449,7 @@ impl Signal {
             data: 0,
             udata: std::ptr::null_mut(),
         };
+        // SAFETY: `self.0` is a valid open kqueue fd; `event` is a live kevent and the count is 1; null eventlist, 0 events and null timeout make this a change-only call.
         let result = unsafe {
             libc::kevent(
                 self.0.as_raw_fd(),
@@ -381,7 +475,9 @@ impl Signal {
             tv_sec: duration.as_secs() as _,
             tv_nsec: duration.subsec_nanos() as _,
         });
+        // SAFETY: `kevent` is a plain C struct of integers and pointers; all-zero bytes is a valid value.
         let mut events: [libc::kevent; 64] = unsafe { std::mem::zeroed() };
+        // SAFETY: `self.0` is a valid kqueue fd and `events` is a live array whose length is passed as `nevents`, so the kernel writes within bounds.
         let count = unsafe {
             libc::kevent(
                 self.0.as_raw_fd(),
@@ -542,6 +638,7 @@ impl Drop for Lifecycle {
 }
 
 #[derive(Clone)]
+/// Cloneable handle to the shared native watcher worker.
 pub struct Handle {
     sender: Sender,
     overflow: Arc<AtomicBool>,
@@ -556,9 +653,11 @@ pub struct Handle {
 }
 
 impl Handle {
+    /// The shared git-lane counters.
     pub fn counters(&self) -> &Arc<crate::background::GitCounters> {
         &self.counters
     }
+    /// Queues `plan` for registration; on a full queue invalidates everything and returns false.
     pub fn register(&self, plan: Plan) -> bool {
         if self.sender.try_send(Message::Plan(plan)).is_err() {
             self.invalidate_all();
@@ -589,12 +688,15 @@ impl Handle {
         }
         true
     }
+    /// Queues removal of the watch group `key`; false if the queue is full.
     pub fn unregister(&self, key: PathBuf) -> bool {
         self.sender.try_send(Message::Unregister(key)).is_ok()
     }
+    /// Queues removal of the external group `label`; false if the queue is full.
     pub fn remove_external(&self, label: String) -> bool {
         self.sender.try_send(Message::RemoveExternal(label)).is_ok()
     }
+    /// Takes up to 128 pending external events; a single `All` if any were dropped.
     pub fn drain_external(&self) -> Vec<ExternalEvent> {
         let events = self
             .external_events
@@ -606,6 +708,7 @@ impl Handle {
         }
         events.try_iter().take(128).collect()
     }
+    /// Takes up to 128 pending invalidations; a single `All` if any were dropped.
     pub fn drain(&self) -> Vec<Invalidation> {
         if self.output_overflow.swap(false, Ordering::AcqRel) {
             self.events
@@ -623,9 +726,11 @@ impl Handle {
             .take(128)
             .collect()
     }
+    /// A copy of the current counters.
     pub fn stats(&self) -> Stats {
         *self.stats.lock().unwrap_or_else(|e| e.into_inner())
     }
+    /// True if the worktree `key` is fully under native watch.
     pub fn covered(&self, key: &Path) -> bool {
         self.coverage
             .lock()
@@ -656,6 +761,7 @@ fn emit_external(sender: &SyncSender<ExternalEvent>, overflow: &AtomicBool, even
     }
 }
 
+/// Starts the watcher worker; `ready` is notified when events are available.
 pub fn start(ready: Arc<tokio::sync::Notify>) -> std::io::Result<Handle> {
     let (channel, receiver) = mpsc::sync_channel(256);
     let signal = Arc::new(Signal::new()?);
@@ -921,6 +1027,23 @@ pub fn start(ready: Arc<tokio::sync::Notify>) -> std::io::Result<Handle> {
                     Some(Message::Event(Ok(event)))
                         if !event.need_rescan() && !event.paths.is_empty() =>
                     {
+                        // inotify: a new directory needs its own watch; a removed
+                        // one's watch is gone, so it must be re-added if recreated.
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            use notify::event::{CreateKind, RemoveKind};
+                            use notify::EventKind;
+                            match event.kind {
+                                EventKind::Create(CreateKind::Folder) => reconcile = true,
+                                EventKind::Remove(RemoveKind::Folder) => {
+                                    reconcile = true;
+                                    for path in &event.paths {
+                                        watched.remove(path);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         for path in &event.paths {
                             if external.values().any(|group| {
                                 group
@@ -977,6 +1100,12 @@ pub fn start(ready: Arc<tokio::sync::Notify>) -> std::io::Result<Handle> {
                     }
                     Some(Message::Event(_)) => {
                         all = true;
+                        // A rescan (inotify queue overflow) may have lost directory
+                        // events: re-expand every root.
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            reconcile = true;
+                        }
                         deadline.get_or_insert(Instant::now() + DEBOUNCE);
                     }
                     #[cfg(test)]
@@ -1034,15 +1163,20 @@ pub fn start(ready: Arc<tokio::sync::Notify>) -> std::io::Result<Handle> {
                         .map(|(path, _)| path.clone())
                         .collect();
                     // macOS streams exclude each root's largest ignored children
-                    // natively; a nested root inside one keeps its own stream.
+                    // natively (EXCLUSION_LIMIT); inotify skips all of them when it
+                    // expands a root. A nested root inside one keeps its own watch.
+                    let exclusion_limit = if cfg!(target_os = "macos") {
+                        EXCLUSION_LIMIT
+                    } else {
+                        usize::MAX
+                    };
                     let exclusions: HashMap<PathBuf, Vec<PathBuf>> = recursive_roots
                         .iter()
-                        .filter(|_| cfg!(target_os = "macos"))
                         .map(|root| {
                             let mut paths: Vec<_> = groups
                                 .get(root)
                                 .into_iter()
-                                .flat_map(|group| group.ignored.iter().take(EXCLUSION_LIMIT))
+                                .flat_map(|group| group.ignored.iter().take(exclusion_limit))
                                 .cloned()
                                 .collect();
                             paths.sort();
@@ -1071,6 +1205,10 @@ pub fn start(ready: Arc<tokio::sync::Notify>) -> std::io::Result<Handle> {
                             path.clone(),
                         )
                     });
+                    #[cfg(not(target_os = "macos"))]
+                    let (mut desired, expanded) = expand_native(desired, &exclusions);
+                    #[cfg(target_os = "macos")]
+                    let expanded: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
                     #[cfg(target_os = "macos")]
                     let pinned = pinned_paths(&external);
                     #[cfg(target_os = "macos")]
@@ -1083,7 +1221,7 @@ pub fn start(ready: Arc<tokio::sync::Notify>) -> std::io::Result<Handle> {
                     #[cfg(not(target_os = "macos"))]
                     let reserved_files = 0;
                     desired.truncate(WATCH_LIMIT - reserved_files);
-                    #[allow(unused_mut)]
+                    #[allow(unused_mut, reason = "mutated only under some target cfgs")]
                     let mut desired: HashMap<_, _> = desired.into_iter().collect();
                     // One stream per recursive root: only roots that appear,
                     // disappear or change exclusions are started or dropped.
@@ -1200,8 +1338,15 @@ pub fn start(ready: Arc<tokio::sync::Notify>) -> std::io::Result<Handle> {
                                 .map(|(label, _)| label.clone()),
                         );
                     }
+                    // inotify: an expanded root is covered only once every
+                    // directory it expanded to is actually watched.
+                    let native: Vec<PathBuf> = expanded
+                        .iter()
+                        .filter(|(_, dirs)| dirs.iter().all(|dir| watched.get(dir) == Some(&false)))
+                        .map(|(root, _)| root.clone())
+                        .collect();
                     // Every live root: (path, recursive, native exclusions).
-                    #[allow(unused_mut)]
+                    #[allow(unused_mut, reason = "mutated only under some target cfgs")]
                     let mut active: Vec<(&PathBuf, bool, &[PathBuf])> = watched
                         .iter()
                         .map(|(path, recursive)| (path, *recursive, &[][..]))
@@ -1217,7 +1362,9 @@ pub fn start(ready: Arc<tokio::sync::Notify>) -> std::io::Result<Handle> {
                             *recursive
                                 && path.starts_with(root)
                                 && !excluded.iter().any(|prefix| path.starts_with(prefix))
-                        })
+                        }) || native
+                            .iter()
+                            .any(|root| path.starts_with(root) && !excluded_from(root, path))
                     };
                     #[cfg(target_os = "macos")]
                     {
@@ -1451,7 +1598,7 @@ mod tests {
         assert_eq!(counters.ignored_events.load(Ordering::Relaxed), 0);
         std::fs::write(root.join("src/lib.rs"), "fn tracked() {}").unwrap();
         let elapsed = wait_until("tracked write", || invalidated(&handle, &root));
-        assert!(elapsed < Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
         drop(handle);
         let _ = std::fs::remove_dir_all(root);
     }

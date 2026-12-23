@@ -9,6 +9,9 @@ fi
 _flazsh_directory_fallback() {
   if (( $+functions[_flazsh_legacy_z] )); then
     _flazsh_legacy_z "$@"
+  elif (( $# == 0 )); then
+    print -ru2 -- 'usage: z QUERY...  (jump to the best-ranked visited directory matching QUERY)'
+    return 2
   else
     print -ru2 -- 'z: directory provider unavailable'
     return 2

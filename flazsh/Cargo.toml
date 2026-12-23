@@ -28,10 +28,14 @@ parking_lot.workspace = true
 memchr.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-flazsh-prompt = { path = "../flazsh-prompt", version = "0.1.0" }
-flazsh-history = { path = "../flazsh-history", version = "0.1.0" }
-flazsh-service = { path = "../flazsh-service", version = "0.1.0" }
-flazsh-env = { path = "../flazsh-env", version = "0.1.0" }
+sha2 = "0.10"
+flazsh-prompt = { path = "../flazsh-prompt", version = "0.2.2" }
+flazsh-highlight = { path = "../flazsh-highlight", version = "0.2.2" }
+flazsh-history = { path = "../flazsh-history", version = "0.2.2" }
+flazsh-service = { path = "../flazsh-service", version = "0.2.2" }
+flazsh-env = { path = "../flazsh-env", version = "0.2.2" }
+flazsh-hints = { path = "../flazsh-hints", version = "0.2.2" }
+flazsh-metrics = { path = "../flazsh-metrics", version = "0.2.2" }
 
 # Lanes (added as they land):
 # git2.workspace = true        # step 1: prompt/git
@@ -41,3 +45,8 @@ flazsh-env = { path = "../flazsh-env", version = "0.1.0" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+flazsh-harness = { path = "../flazsh-harness" }
+anyhow.workspace = true
+
+[lints]
+workspace = true

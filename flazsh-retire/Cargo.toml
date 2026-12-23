@@ -17,3 +17,6 @@ libc.workspace = true
 flazsh-cutover = { path = "../flazsh-cutover" }
 flazsh-history = { path = "../flazsh-history" }
 rusqlite.workspace = true
+
+[lints]
+workspace = true

@@ -50,9 +50,16 @@ pub(crate) struct ScopeEntry {
     /// None for the global scope: a scoped open resolves the current global
     /// index, so a picker that has closed never pins an old generation.
     pub index: Option<Arc<Index>>,
-    /// Highest `history.id` already folded into `index`.
-    pub last_id: i64,
+    pub covered: Coverage,
     pub built: Instant,
+}
+/// History rows already folded into an index: the highest `history.id` and how
+/// many rows had ids up to it. Ids only grow, so fewer such rows now means rows
+/// vanished (forget/vacuum) and the index can no longer be patched.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Coverage {
+    pub last_id: i64,
+    pub rows: i64,
 }
 pub(crate) struct ScopeCache {
     pub entries: HashMap<u64, ScopeEntry>,
@@ -85,7 +92,7 @@ impl ScopeCache {
         self.entries
             .values()
             .filter(|entry| entry.scope == *scope)
-            .max_by_key(|entry| (entry.last_id, entry.built))
+            .max_by_key(|entry| (entry.covered.last_id, entry.built))
     }
 }
 pub(crate) struct ScopeJob {
@@ -120,22 +127,24 @@ pub(crate) fn spawn_worker(
                         let cache = cache.lock().unwrap();
                         cache.latest(&job.scope).and_then(|entry| {
                             let index = entry.index.as_ref()?;
-                            Some((entry.version, Arc::clone(index), entry.last_id, entry.built))
+                            Some((entry.version, Arc::clone(index), entry.covered, entry.built))
                         })
                     };
-                    let (index, last_id, built) = match previous {
-                        _ if job.scope == SearchScope::Global => (global(), 0, Instant::now()),
-                        Some((cached, index, last_id, built)) if cached == version => {
-                            (index, last_id, built)
+                    let (index, covered, built) = match previous {
+                        _ if job.scope == SearchScope::Global => {
+                            (global(), Coverage::default(), Instant::now())
                         }
-                        Some((_, index, last_id, built)) if built.elapsed() < FULL_REBUILD => {
-                            let (index, last_id) =
-                                patch(read, &job.scope, generation, &index, last_id)?;
-                            (index, last_id, built)
+                        Some((cached, index, covered, built)) if cached == version => {
+                            (index, covered, built)
+                        }
+                        Some((_, index, covered, built)) if built.elapsed() < FULL_REBUILD => {
+                            let (index, covered) =
+                                patch(read, &job.scope, generation, &index, covered)?;
+                            (index, covered, built)
                         }
                         _ => {
-                            let (index, last_id) = prepare(read, &job.scope, generation)?;
-                            (index, last_id, Instant::now())
+                            let (index, covered) = prepare(read, &job.scope, generation)?;
+                            (index, covered, Instant::now())
                         }
                     };
                     let generation = index.generation();
@@ -146,7 +155,7 @@ pub(crate) fn spawn_worker(
                             scope: job.scope,
                             version,
                             index,
-                            last_id,
+                            covered,
                             built,
                         },
                     );
@@ -162,12 +171,17 @@ pub(crate) fn spawn_worker(
         .map_err(|error| Error::Storage(error.to_string()))?;
     Ok(sender)
 }
-fn max_id(read: &Connection) -> Result<i64, Error> {
-    Ok(
-        read.query_row("SELECT COALESCE(MAX(id),0) FROM history", [], |row| {
-            row.get(0)
-        })?,
-    )
+fn coverage(read: &Connection) -> Result<Coverage, Error> {
+    Ok(read.query_row(
+        "SELECT COALESCE(MAX(id),0),COUNT(*) FROM history",
+        [],
+        |row| {
+            Ok(Coverage {
+                last_id: row.get(0)?,
+                rows: row.get(1)?,
+            })
+        },
+    )?)
 }
 /// Rows of `scope`, optionally limited to `history.id` in `(after, upto]`.
 fn scoped_commands(
@@ -218,33 +232,80 @@ fn scoped_commands(
         .query_map(rusqlite::params_from_iter(values), map)?
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
-/// Full build; returns the index and the history id it covers.
+/// Full build; returns the index and the history rows it covers.
 pub(crate) fn prepare(
     read: &Connection,
     scope: &SearchScope,
     generation: u64,
-) -> Result<(Arc<Index>, i64), Error> {
-    let covered = max_id(read)?;
+) -> Result<(Arc<Index>, Coverage), Error> {
+    let covered = coverage(read)?;
     let commands = scoped_commands(read, scope, None)?;
     Ok((Arc::new(Index::new(generation, commands)), covered))
 }
-/// Fold history rows added since `last_id` into a previously built index.
+/// Fold history rows added since `covered` into a previously built index.
 /// An unchanged scope reuses the old index untouched.
 pub(crate) fn patch(
     read: &Connection,
     scope: &SearchScope,
     generation: u64,
     index: &Arc<Index>,
-    last_id: i64,
-) -> Result<(Arc<Index>, i64), Error> {
-    let covered = max_id(read)?;
-    if covered < last_id {
+    covered: Coverage,
+) -> Result<(Arc<Index>, Coverage), Error> {
+    // One statement, one snapshot: an append between two reads would look like a delete.
+    let (now, appended): (Coverage, i64) = read.query_row(
+        "SELECT COALESCE(MAX(id),0),COUNT(*),(SELECT COUNT(*) FROM history WHERE id>?1) FROM history",
+        [covered.last_id],
+        |row| {
+            Ok((
+                Coverage {
+                    last_id: row.get(0)?,
+                    rows: row.get(1)?,
+                },
+                row.get(2)?,
+            ))
+        },
+    )?;
+    if now.rows - appended != covered.rows {
         // Rows vanished (forget/vacuum): the cached index can no longer be trusted.
         return prepare(read, scope, generation);
     }
-    let added = scoped_commands(read, scope, Some((last_id, covered)))?;
+    let added = scoped_commands(read, scope, Some((covered.last_id, now.last_id)))?;
     if added.is_empty() {
-        return Ok((Arc::clone(index), covered));
+        return Ok((Arc::clone(index), now));
     }
-    Ok((Arc::new(index.updated(generation, &added)), covered))
+    Ok((Arc::new(index.updated(generation, &added)), now))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_rebuilds_when_an_older_row_is_forgotten() {
+        let read = Connection::open_in_memory().unwrap();
+        read.execute_batch(
+            "CREATE TABLE commands(id INTEGER PRIMARY KEY,argv TEXT);
+             CREATE TABLE places(id INTEGER PRIMARY KEY,host TEXT,dir TEXT);
+             CREATE TABLE history(id INTEGER PRIMARY KEY,session INT,command_id INT,place_id INT,exit_status INT,start_time INT);
+             INSERT INTO commands VALUES(1,'exitr'),(2,'exit');
+             INSERT INTO places VALUES(1,'host','/p');
+             INSERT INTO history VALUES(1,1,1,1,127,10),(2,1,2,1,0,20);",
+        )
+        .unwrap();
+        let scope = SearchScope::Directory(b"/p".to_vec());
+        let (index, covered) = prepare(&read, &scope, 1).unwrap();
+        assert_eq!(index.suggest(b"exitr").as_deref(), Some(&b"exitr"[..]));
+        // The newest id survives, so only the row count reveals the delete.
+        read.execute_batch(
+            "DELETE FROM history WHERE id=1; INSERT INTO history VALUES(3,1,2,1,0,30);",
+        )
+        .unwrap();
+        let (index, covered) = patch(&read, &scope, 2, &index, covered).unwrap();
+        assert_eq!(index.suggest(b"exitr"), None);
+        assert_eq!((covered.last_id, covered.rows), (3, 2));
+        let (same, _) = patch(&read, &scope, 3, &index, covered).unwrap();
+        assert!(
+            Arc::ptr_eq(&same, &index),
+            "unchanged scope reuses its index"
+        );
+    }
 }

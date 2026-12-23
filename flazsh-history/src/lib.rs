@@ -4,9 +4,11 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub mod feedback;
+pub mod pairs;
 mod prefix;
 pub mod search;
 pub mod suggest;
@@ -110,6 +112,26 @@ pub struct Command {
     pub last_seen: i64,
 }
 
+/// A recorded command and how its runs went, for choosing what to forget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRuns {
+    pub id: i64,
+    pub text: Vec<u8>,
+    pub runs: u64,
+    /// Runs that exited 127: the shell found no such command (typically a typo).
+    pub not_found: u64,
+    pub last_seen: i64,
+}
+
+/// What `forget` erased. `kept` runs are still above their session's
+/// watermark and may be replayed, so they stay until the shell acknowledges them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Forgotten {
+    pub commands: u64,
+    pub runs: u64,
+    pub kept: u64,
+}
+
 /// Per-command usage kept between refreshes, in text order: the search index and
 /// the suggestion catalog both sort by text, so their builds see presorted input.
 /// Both share its texts.
@@ -118,7 +140,15 @@ pub struct Corpus {
     last_id: i64,
     rows: i64,
     scored_at: i64,
+    /// Folded runs still awaiting their exit status (history id, text): an END
+    /// updates its row in place, so only these re-reads can see a late 127.
+    pending: Vec<(i64, Arc<[u8]>)>,
 }
+
+/// Runs awaiting an exit status are tracked for a day, at most this many; any
+/// beyond are taken as found, which only ever keeps a suggestion visible.
+const MAX_PENDING: usize = 4096;
+const PENDING_HORIZON: i64 = 86400;
 
 impl Corpus {
     pub fn usage(&self) -> &[suggest::Usage] {
@@ -145,7 +175,14 @@ impl Corpus {
     }
 
     /// One appended row, scored at its own start time.
-    fn record(&mut self, command_id: i64, started: i64, text: &[u8], now: i64) {
+    fn record(&mut self, run: Run<'_>, now: i64) {
+        let Run {
+            id,
+            command_id,
+            started,
+            text,
+            exit_status,
+        } = run;
         let at = match self
             .usage
             .binary_search_by(|entry| entry.text.as_ref().cmp(text))
@@ -161,12 +198,13 @@ impl Corpus {
                     at,
                     suggest::Usage {
                         command_id,
-                        text: std::sync::Arc::from(text),
+                        text: Arc::from(text),
                         occurrences: 0,
                         short_count: 0.0,
                         long_count: 0.0,
                         last_seen: started,
                         origin: suggest::Origin::Unknown,
+                        not_found: 0,
                     },
                 );
                 at
@@ -175,8 +213,65 @@ impl Corpus {
         let entry = &mut self.usage[at];
         entry.occurrences += 1;
         entry.last_seen = entry.last_seen.max(started);
-        entry.add_decayed(1.0, now.saturating_sub(started));
+        // A run stamped ahead of `now` (client clock ahead, NTP step back) counts as now.
+        entry.add_decayed(1.0, now.saturating_sub(started).max(0));
+        match exit_status {
+            Some(127) => entry.not_found = entry.not_found.saturating_add(1),
+            None if self.pending.len() < MAX_PENDING => {
+                self.pending.push((id, Arc::clone(&entry.text)));
+            }
+            _ => {}
+        }
     }
+
+    /// Re-read pending runs; count those that finished with 127. Returns whether
+    /// any count changed.
+    fn settle(&mut self, transaction: &Transaction<'_>) -> Result<bool> {
+        if self.pending.is_empty() {
+            return Ok(false);
+        }
+        let mut statement =
+            transaction.prepare_cached("SELECT exit_status FROM history WHERE id=?1")?;
+        let statuses = self
+            .pending
+            .iter()
+            .map(|(id, _)| {
+                statement
+                    .query_row([id], |row| row.get::<_, Option<i32>>(0))
+                    .optional()
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut changed = false;
+        let mut statuses = statuses.into_iter();
+        let pending = std::mem::take(&mut self.pending);
+        for (id, text) in pending {
+            match statuses.next().flatten() {
+                Some(None) => self.pending.push((id, text)),
+                Some(Some(127)) => {
+                    if let Ok(at) = self
+                        .usage
+                        .binary_search_by(|entry| entry.text.as_ref().cmp(&text))
+                    {
+                        let entry = &mut self.usage[at];
+                        entry.not_found = entry.not_found.saturating_add(1);
+                        changed = true;
+                    }
+                }
+                // Finished otherwise, or erased.
+                _ => {}
+            }
+        }
+        Ok(changed)
+    }
+}
+
+/// One history row as `advance` folds it.
+struct Run<'a> {
+    id: i64,
+    command_id: i64,
+    started: i64,
+    text: &'a [u8],
+    exit_status: Option<i32>,
 }
 
 static OPEN_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
@@ -185,6 +280,9 @@ static OPEN_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 pub fn open_connections() -> usize {
     OPEN_CONNECTIONS.load(Ordering::Relaxed)
 }
+
+/// The most a writer keeps of the WAL file after a checkpoint resets it.
+pub const WAL_LIMIT_BYTES: i64 = 4 * 1024 * 1024;
 
 /// A counted connection with an explicit small page cache. SQLite's default is
 /// 2 MiB per connection and the daemon holds several; every query here is a
@@ -197,6 +295,11 @@ impl Lean {
     pub fn new(connection: Connection) -> rusqlite::Result<Self> {
         connection.busy_timeout(Duration::from_millis(250))?;
         connection.pragma_update(None, "cache_size", -512)?;
+        // A reader that pins the WAL lets it grow past the autocheckpoint size,
+        // and SQLite keeps the file at its high-water mark. Whichever writer
+        // restarts the log truncates it to its own limit, so every connection to
+        // the file carries one (harmless on a read-only connection).
+        connection.pragma_update(None, "journal_size_limit", WAL_LIMIT_BYTES)?;
         OPEN_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
         Ok(Self(connection))
     }
@@ -228,6 +331,36 @@ impl std::ops::DerefMut for Lean {
     }
 }
 
+/// Keep the history file to its owner: it holds every command typed, secrets on a command line
+/// included, and zsh writes its own history 0600. A new file is created 0600 (SQLite gives the
+/// WAL and shared-memory files the database's mode); an existing one, with its `-wal` and
+/// `-shm`, loses its group and other bits. Owner bits never change, so a read-only file stays
+/// read-only. Best effort: what this user cannot create or chmod is left to SQLite's own error.
+fn keep_private(path: &Path) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let name = path.as_os_str().as_encoded_bytes();
+    if name.is_empty() || name.starts_with(b":") || name.starts_with(b"file:") {
+        return; // in-memory, temporary or URI database: no file of that name
+    }
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        let Ok(metadata) = std::fs::metadata(&file) else {
+            continue;
+        };
+        let mode = metadata.permissions().mode();
+        // Regular files only: a path that names a directory by mistake keeps its mode.
+        if metadata.is_file() && mode & 0o077 != 0 {
+            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode & 0o700));
+        }
+    }
+}
+
 /// The connection is `Send`, not `Sync`: move it to one dedicated history thread.
 pub struct History {
     connection: Lean,
@@ -247,6 +380,7 @@ impl History {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        keep_private(path.as_ref());
         let connection = Lean::new(Connection::open(path)?)?;
         if rusqlite::version_number() < 3_051_003 {
             return Err(Error::Invalid("SQLite 3.51.3 or newer is required"));
@@ -296,6 +430,12 @@ impl History {
         if events.len() > 128 {
             return Err(Error::Invalid("batch exceeds 128 events"));
         }
+        if events.iter().any(|event| match event.kind {
+            EventKind::Begin { started, .. } => started < 0,
+            EventKind::End { finished, .. } => finished < 0,
+        }) {
+            return Err(Error::Invalid("negative timestamp"));
+        }
         let bytes = events
             .iter()
             .try_fold(0usize, |total, event| {
@@ -304,28 +444,18 @@ impl History {
                         command,
                         host,
                         directory,
-                        started,
-                    } => {
-                        if *started < 0 {
-                            return None;
-                        }
-                        33usize
-                            .checked_add(command.len())?
-                            .checked_add(host.len())?
-                            .checked_add(directory.len())?
-                    }
-                    EventKind::End { finished, .. } => {
-                        if *finished < 0 {
-                            return None;
-                        }
-                        21
-                    }
+                        ..
+                    } => 33usize
+                        .checked_add(command.len())?
+                        .checked_add(host.len())?
+                        .checked_add(directory.len())?,
+                    EventKind::End { .. } => 21,
                 };
                 total
                     .checked_add(data_len)?
                     .checked_add(event.session.len())
             })
-            .ok_or(Error::Invalid("batch length overflow"))?;
+            .ok_or(Error::Invalid("batch exceeds 64 KiB"))?;
         if bytes > 65536 {
             return Err(Error::Invalid("batch exceeds 64 KiB"));
         }
@@ -451,6 +581,100 @@ impl History {
         Ok(commands)
     }
 
+    /// Every command with its run counts, most recently used first. One
+    /// sequential scan folded here: SQL GROUP BY over every run either sorts
+    /// them in a temp b-tree or visits them in index order, both 5-8x slower.
+    pub fn command_runs(&self) -> Result<Vec<CommandRuns>> {
+        let mut runs = std::collections::HashMap::<i64, (u64, u64, i64)>::new();
+        let mut statement = self
+            .connection
+            .prepare("SELECT command_id,exit_status IS 127,start_time FROM history NOT INDEXED")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(id) = row.get::<_, Option<i64>>(0)? else {
+                continue;
+            };
+            let entry = runs.entry(id).or_insert((0, 0, i64::MIN));
+            entry.0 += 1;
+            entry.1 += u64::from(row.get::<_, bool>(1)?);
+            entry.2 = entry.2.max(row.get::<_, Option<i64>>(2)?.unwrap_or(0));
+        }
+        drop(rows);
+        let mut statement = self.connection.prepare("SELECT id,argv FROM commands")?;
+        let mut rows = statement.query([])?;
+        let mut commands = Vec::with_capacity(runs.len());
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            if let Some(&(runs, not_found, last_seen)) = runs.get(&id) {
+                commands.push(CommandRuns {
+                    id,
+                    text: row
+                        .get_ref(1)?
+                        .as_bytes()
+                        .map_err(rusqlite::Error::from)?
+                        .to_vec(),
+                    runs,
+                    not_found,
+                    last_seen,
+                });
+            }
+        }
+        commands.sort_unstable_by_key(|command| std::cmp::Reverse((command.last_seen, command.id)));
+        Ok(commands)
+    }
+
+    /// Erase every run of each command: history rows, their timing and replay
+    /// payloads, then the text once no run remains. Two kinds of run stay
+    /// (counted in `kept`) because erasing them would break recording: one with
+    /// an event above its session's watermark could be replayed and come back,
+    /// and one still awaiting its END needs its BEGIN event to match. Readers
+    /// notice on their next `advance`, which reloads in full when rows disappear.
+    pub fn forget(&mut self, command_ids: &[i64]) -> Result<Forgotten> {
+        const RUNS: &str = "SELECT id FROM history WHERE command_id=?1 AND id NOT IN (
+               SELECT e.history_id FROM flazsh_events e
+               JOIN flazsh_sessions s ON s.token=e.session JOIN history h ON h.id=e.history_id
+               WHERE e.sequence>s.watermark OR h.exit_status IS NULL)";
+        // Zero deleted cells instead of leaving the text in free pages.
+        self.connection.execute_batch("PRAGMA secure_delete=ON")?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut forgotten = Forgotten::default();
+        for id in command_ids {
+            for table in ["flazsh_timing", "flazsh_events"] {
+                transaction.execute(
+                    &format!("DELETE FROM {table} WHERE history_id IN ({RUNS})"),
+                    [id],
+                )?;
+            }
+            forgotten.runs += transaction
+                .execute(&format!("DELETE FROM history WHERE id IN ({RUNS})"), [id])?
+                as u64;
+            let kept: i64 = transaction.query_row(
+                "SELECT COUNT(*) FROM history WHERE command_id=?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            forgotten.kept += kept as u64;
+            if kept == 0 {
+                forgotten.commands +=
+                    transaction.execute("DELETE FROM commands WHERE id=?1", [id])? as u64;
+            }
+        }
+        transaction.commit()?;
+        // Fold the WAL into the database and empty it: its frames still hold the
+        // text as first written. A reader that outlasts the busy timeout fails this.
+        let busy: i64 =
+            self.connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Err(Error::Invalid(
+                "forgotten text may remain in the WAL: a reader held it",
+            ));
+        }
+        Ok(forgotten)
+    }
+
     /// Read a consistent historical training snapshot off the interactive path.
     /// Cutoff row + time fence support chronological replay without future rows.
     /// Counts decay with 7/90-day horizons using day buckets (an approximation).
@@ -460,7 +684,7 @@ impl History {
             Some(value) => value,
             None => newest(&transaction)?,
         };
-        let usage = usage_through(&transaction, cutoff, now)?;
+        let usage = usage_through(&transaction, cutoff, now, now)?;
         transaction.commit()?;
         Ok(usage)
     }
@@ -472,12 +696,35 @@ impl History {
             .query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
 
+    /// Usage as the daemon would have seen it at `now`, through history row `cutoff`,
+    /// sorted by text. For offline replay of the ranker; the daemon uses `corpus`.
+    pub fn usage_as_of(&self, cutoff: i64, now: i64) -> Result<Vec<suggest::Usage>> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let mut usage = usage_through(&transaction, cutoff, now, now)?;
+        transaction.commit()?;
+        usage.sort_unstable_by(|left, right| left.text.cmp(&right.text));
+        Ok(usage)
+    }
+
     /// Full usage load, plus the row fingerprint `advance` uses to stay incremental.
     pub fn corpus(&self, now: i64) -> Result<Corpus> {
         let transaction = self.connection.unchecked_transaction()?;
         let last_id = newest(&transaction)?;
         let rows = transaction.query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))?;
-        let mut usage = usage_through(&transaction, last_id, now)?;
+        // Every row through last_id, as `advance` folds them: none waits on the clock.
+        let mut usage = usage_through(&transaction, last_id, i64::MAX, now)?;
+        let mut statement = transaction.prepare(
+            "SELECT h.id,c.argv FROM history h JOIN commands c ON c.id=h.command_id
+             WHERE h.start_time>=?1 AND h.exit_status IS NULL AND h.id<=?2
+             ORDER BY h.id DESC LIMIT ?3",
+        )?;
+        let pending = statement
+            .query_map(
+                params![now - PENDING_HORIZON, last_id, MAX_PENDING as i64],
+                |row| Ok((row.get(0)?, Arc::from(row.get_ref(1)?.as_bytes()?))),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
         transaction.commit()?;
         usage.sort_unstable_by(|left, right| left.text.cmp(&right.text));
         // Doubling growth left 65,536 slots for 47,458 entries (a 64-byte value each).
@@ -487,6 +734,7 @@ impl History {
             last_id,
             rows,
             scored_at: now,
+            pending,
         })
     }
 
@@ -512,20 +760,28 @@ impl History {
             *corpus = self.corpus(now)?;
             return Ok(true);
         }
+        // An END only updates its row: settle earlier runs before the append check.
+        let settled = corpus.settle(&transaction)?;
         if appended == 0 {
-            return Ok(false);
+            return Ok(settled);
         }
         corpus.decay_to(now);
         let mut statement = transaction.prepare(
-            "SELECT h.command_id,h.start_time,c.argv FROM history h JOIN commands c ON c.id=h.command_id
-             WHERE h.id>?1 AND h.id<=?2 AND h.start_time<=?3",
+            "SELECT h.id,h.command_id,h.start_time,c.argv,h.exit_status FROM history h
+             JOIN commands c ON c.id=h.command_id WHERE h.id>?1 AND h.id<=?2",
         )?;
-        let mut found = statement.query(params![corpus.last_id, last_id, now])?;
+        // No start_time filter: `last_id` moves past every row read here, so a row
+        // stamped ahead of `now` that was skipped would never be folded in.
+        let mut found = statement.query(params![corpus.last_id, last_id])?;
         while let Some(row) = found.next()? {
             corpus.record(
-                row.get(0)?,
-                row.get(1)?,
-                row.get_ref(2)?.as_bytes().map_err(rusqlite::Error::from)?,
+                Run {
+                    id: row.get(0)?,
+                    command_id: row.get(1)?,
+                    started: row.get(2)?,
+                    text: row.get_ref(3)?.as_bytes().map_err(rusqlite::Error::from)?,
+                    exit_status: row.get(4)?,
+                },
                 now,
             );
         }
@@ -566,19 +822,21 @@ impl History {
     }
 }
 
-/// Usage through history row `cutoff` at `now`: occurrences, last use, and counts
-/// decayed with 7/90-day horizons using day buckets (an approximation).
+/// Usage through history row `cutoff`, of runs started by `until`, scored at `now`:
+/// occurrences, last use, and counts decayed with 7/90-day horizons using day buckets
+/// (an approximation). A run stamped after `now` is scored as if run at `now`.
 fn usage_through(
     transaction: &Transaction<'_>,
     cutoff: i64,
+    until: i64,
     now: i64,
 ) -> Result<Vec<suggest::Usage>> {
     let mut statement = transaction.prepare(
-        "SELECT c.id,c.argv,COUNT(*),MAX(h.start_time) FROM commands c JOIN history h ON h.command_id=c.id
-         WHERE h.id<=?1 AND h.start_time<=?2 GROUP BY c.id"
+        "SELECT c.id,c.argv,COUNT(*),MAX(h.start_time),SUM(h.exit_status IS 127) FROM commands c
+         JOIN history h ON h.command_id=c.id WHERE h.id<=?1 AND h.start_time<=?2 GROUP BY c.id",
     )?;
     let mut usage = statement
-        .query_map(params![cutoff, now], |row| {
+        .query_map(params![cutoff, until], |row| {
             Ok(suggest::Usage {
                 command_id: row.get(0)?,
                 text: std::sync::Arc::from(row.get_ref(1)?.as_bytes()?),
@@ -587,6 +845,7 @@ fn usage_through(
                 long_count: 0.0,
                 last_seen: row.get(3)?,
                 origin: suggest::Origin::Unknown,
+                not_found: row.get::<_, i64>(4)?.clamp(0, u32::MAX.into()) as u32,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -600,13 +859,13 @@ fn usage_through(
         "SELECT command_id,MAX(start_time),COUNT(*) FROM history
          WHERE id<=?1 AND start_time<=?2 GROUP BY command_id,start_time/86400",
     )?;
-    let mut rows = statement.query(params![cutoff, now])?;
+    let mut rows = statement.query(params![cutoff, until])?;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
         let seen: i64 = row.get(1)?;
         let count: i64 = row.get(2)?;
         if let Some(&index) = ids.get(&id) {
-            usage[index].add_decayed(count.max(0) as f64, now.saturating_sub(seen));
+            usage[index].add_decayed(count.max(0) as f64, now.saturating_sub(seen).max(0));
         }
     }
     drop(rows);

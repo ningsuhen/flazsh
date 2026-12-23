@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -101,10 +101,17 @@ fn promoted_autoloads(stage: &Path, contract: bool) -> Result<Vec<(String, Strin
 
 pub(crate) fn build(config: &Path, store: &Path) -> Result<PathBuf> {
     let input = config;
-    let config = fs::canonicalize(config)?;
-    fs::create_dir_all(store)?;
-    let store = fs::canonicalize(store)?;
+    let config = canonical(config)?;
+    fs::create_dir_all(store).map_err(|error| format!("{}: {error}", store.display()))?;
+    let store = canonical(store)?;
     let dependencies = dependencies::Contract::discover(input, &store)?;
+    if dependencies.is_none() {
+        eprintln!(
+            "flazsh-build: warning: no {}.dependencies sidecar; verify and refresh will reject \
+             this generation (write one with `flazsh-build deps`)",
+            input.display()
+        );
+    }
     fs::create_dir_all(store.join("generations"))?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let token = format!("{}-{stamp}", std::process::id());
@@ -187,6 +194,7 @@ pub(crate) fn build(config: &Path, store: &Path) -> Result<PathBuf> {
         "zsh-version",
         "modules.zsh",
         "runtime-required.txt",
+        "eager.names",
     ];
     let mut parts: Vec<Vec<u8>> = files
         .iter()
@@ -217,7 +225,7 @@ pub(crate) fn build(config: &Path, store: &Path) -> Result<PathBuf> {
     }
     // Loader policy affects generated init even when captured shell state is identical.
     // Keep prior immutable generations usable, but never reuse their old init.
-    parts.push(b"flazsh-loader-absolute-providers-v3".to_vec());
+    parts.push(b"flazsh-loader-absolute-providers-v4".to_vec());
     let names = fs::read_to_string(stage.0.join("functions.names"))?;
     if names
         .split_terminator('\n')
@@ -234,6 +242,22 @@ pub(crate) fn build(config: &Path, store: &Path) -> Result<PathBuf> {
         .map(|name| shell_path(&generation.join("functions.zwc").join(name)))
         .collect::<Result<Vec<_>>>()?
         .join(" ");
+    // Functions whose bodies other functions copy through $functions[...] load
+    // now, so the copy is the body and not an autoload stub (see capture.zsh).
+    let eager = fs::read_to_string(stage.0.join("eager.names"))?;
+    let eager: Vec<&str> = eager.lines().filter(|name| !name.is_empty()).collect();
+    if eager
+        .iter()
+        .any(|name| !names.contains(&format!("/{name}'")))
+    {
+        return Err("an eager function must be one the digest holds".into());
+    }
+    let eager_init = if eager.is_empty() {
+        String::new()
+    } else {
+        let names = eager.iter().map(|name| quote(name)).collect::<Vec<_>>();
+        format!("builtin autoload +X -- {} || return\n", names.join(" "))
+    };
     let mut promoted_init = String::new();
     for flags in promoted
         .iter()
@@ -260,12 +284,13 @@ pub(crate) fn build(config: &Path, store: &Path) -> Result<PathBuf> {
          builtin source {} || return\n\
          builtin source {} || return\n\
          builtin autoload -Uz -- {} || return\n\
-         builtin source {} || return\n\
+         {}builtin source {} || return\n\
          {}builtin source {}\n",
         shell_path(&generation.join("modules.zsh"))?,
         shell_path(&generation.join("globals.zsh"))?,
         shell_path(&generation.join("state.zsh"))?,
         names,
+        eager_init,
         shell_path(&generation.join("deferred.zsh"))?,
         promoted_init,
         shell_path(&generation.join("options.zsh"))?,
@@ -326,7 +351,7 @@ pub(crate) fn build(config: &Path, store: &Path) -> Result<PathBuf> {
 /// every `fpath` directory, as absolute existing paths. Output is a starting
 /// point for the author-reviewed `.dependencies` sidecar, one path per line.
 fn probe_dependencies(config: &Path) -> Result<Vec<PathBuf>> {
-    let config = fs::canonicalize(config)?;
+    let config = canonical(config)?;
     let dir = std::env::temp_dir().join(format!("flazsh-probe-{}", std::process::id()));
     fs::create_dir_all(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
@@ -366,15 +391,64 @@ fn probe_dependencies(config: &Path) -> Result<Vec<PathBuf>> {
             continue;
         };
         let path = Path::new(path);
-        if path.is_absolute() && path != config && fs::symlink_metadata(path).is_ok() {
+        if path.is_absolute()
+            && path != config
+            && fs::symlink_metadata(path).is_ok()
+            && !is_compinit_dump(path)
+        {
             roots.insert(path.to_owned());
         }
     }
     Ok(roots.into_iter().collect())
 }
 
-fn main() -> Result<std::process::ExitCode> {
+/// compinit sources its dump, but the dump is a cache any shell rewrites: Ubuntu's /etc/zsh/zshrc
+/// re-dumps with the stock fpath on every interactive start, the build writes it back. As an input
+/// it makes every refresh after a login fail with "dependency inputs changed".
+fn is_compinit_dump(path: &Path) -> bool {
+    let mut head = [0u8; 8];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .is_ok_and(|()| &head == b"#files: ")
+}
+
+const USAGE: &str = "usage: flazsh-build TRUSTED_ZSHRC STORE_DIRECTORY | verify GENERATION | refresh TRUSTED_ZSHRC STORE_DIRECTORY | agent-plist TRUSTED_ZSHRC STORE_DIRECTORY | gc FLAZSH_HOME | deps TRUSTED_ZSHRC";
+
+fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--help" || arg == "-h" || arg == "help")
+    {
+        println!("{USAGE}");
+        return std::process::ExitCode::SUCCESS;
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("flazsh-build {}", env!("CARGO_PKG_VERSION"));
+        return std::process::ExitCode::SUCCESS;
+    }
+    match run(&args) {
+        Ok(code) => code,
+        Err(error) if error.to_string() == USAGE => {
+            eprintln!("{USAGE}");
+            std::process::ExitCode::from(2)
+        }
+        Err(error) => {
+            eprintln!("flazsh-build: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// `fs::canonicalize` whose error names the path (io errors alone do not).
+pub(crate) fn canonical(path: &Path) -> Result<PathBuf> {
+    fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+fn run(args: &[std::ffi::OsString]) -> Result<std::process::ExitCode> {
     if args.len() == 2 && args[0] == "verify" {
         dependencies::Contract::verify(Path::new(&args[1]))?;
         println!("dependency inputs unchanged");
@@ -396,7 +470,7 @@ fn main() -> Result<std::process::ExitCode> {
         return refresh::agent_plist(Path::new(&args[1]), Path::new(&args[2]));
     }
     if args.len() != 2 {
-        return Err("usage: flazsh-build TRUSTED_ZSHRC STORE_DIRECTORY | verify GENERATION | refresh TRUSTED_ZSHRC STORE_DIRECTORY | agent-plist TRUSTED_ZSHRC STORE_DIRECTORY | gc FLAZSH_HOME | deps TRUSTED_ZSHRC".into());
+        return Err(USAGE.into());
     }
     let generation = build(Path::new(&args[0]), Path::new(&args[1]))?;
     println!("{}", generation.display());

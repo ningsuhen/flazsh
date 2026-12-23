@@ -21,3 +21,5 @@ __pycache__/
 *.zwc
 *.log
 bench-out/
+dist/
+/.landing.env

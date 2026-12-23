@@ -10,13 +10,15 @@ R="@REPO@"
 [ -f "$R/flazsh-module/flazsh.so" ] || { echo "missing flazsh-module/flazsh.so: run the make command above" >&2; exit 1; }
 [ "$R/flazsh-module/flazsh.so" -nt "$R/flazsh-module/flazsh.zig" ] || { echo "flazsh.so is older than flazsh.zig: rebuild it" >&2; exit 1; }
 H="${FLAZSH_HOME:-$HOME/.local/share/flazsh}"
+# Atomic symlink swap: rename over the link itself, never into the directory it points to.
+case "$(uname)" in Linux) NOFOLLOW=-T ;; *) NOFOLLOW=-h ;; esac
 SUM=$( { cat "$R"/flazsh-module/*.zsh "$R/flazsh-module/flazsh.so"; echo bundle-alias; /bin/zsh --version; } | shasum -a 256 | cut -c1-16)
 D="$H/assets/$SUM"
 mkdir -p "$H/assets" "$H/bin"
 if [ ! -d "$D" ]; then
   T="$D.tmp.$$"; mkdir -p "$T"
   cp "$R"/flazsh-module/*.zsh "$R/flazsh-module/flazsh.so" "$T/"
-  codesign --force -s - "$T/flazsh.so"
+  [ "$(uname)" != Darwin ] || codesign --force -s - "$T/flazsh.so"
   # Homebrew zsh (native arm64) looks for <module>.bundle; Apple zsh looks for .so; ship both.
   ln -s flazsh.so "$T/flazsh.bundle"
   # Byte-compile after the copy so each .zwc is newer than its .zsh (zsh then loads
@@ -30,7 +32,7 @@ if [ ! -d "$D" ]; then
   mv "$T" "$D"
   chmod a-w "$D"
 fi
-ln -sfn "assets/$SUM" "$H/runtime.new" && mv -fh "$H/runtime.new" "$H/runtime"
+ln -sfn "assets/$SUM" "$H/runtime.new" && mv -f $NOFOLLOW "$H/runtime.new" "$H/runtime"
 # Never expose a partial binary: copy beside the target, then rename (always, as
 # the tool builds can change without changing $SUM). flazsh-build is installed
 # too: the profile refresh agent (build-store.sh) runs it unattended.
@@ -40,7 +42,7 @@ for tool in flazsh-ctl flazsh-build; do
   cp "$R/target/release/$tool" "$staged"
   chmod 755 "$staged"
   mv -f "$staged" "$H/bin/$tool.$SUM"
-  ln -sfn "$tool.$SUM" "$H/bin/$tool.new" && mv -fh "$H/bin/$tool.new" "$H/bin/$tool"
+  ln -sfn "$tool.$SUM" "$H/bin/$tool.new" && mv -f $NOFOLLOW "$H/bin/$tool.new" "$H/bin/$tool"
 done
 # Keep the live target and the newest other version (rollback); drop older ones.
 # Unlinking a binary a running process still maps is safe on this filesystem.

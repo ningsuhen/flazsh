@@ -170,13 +170,16 @@ jobs:
           git commit -m "flazsh ${TAG}"
           git push
 
+  # Linux packaging: cargo-deb the amd64 and arm64 .debs, attach them to the release, and (once
+  # the owner creates ningsuhen/apt) publish them to the apt repo. The Linux legs only
+  # exist when LINUX_ENABLED is true; without them there are no .debs to ship.
   apt:
-    needs: build
-    if: vars.APT_ENABLED == 'true' && vars.LINUX_ENABLED == 'true'
+    needs: [build, release]
+    if: vars.LINUX_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      GH_TOKEN: ${{ secrets.APT_TOKEN }}
+    permissions:
+      contents: write  # attach the .debs to the release
     steps:
       - uses: actions/checkout@v5
         with:
@@ -197,25 +200,34 @@ jobs:
 
       - name: Build .deb packages
         run: |
-          maintainer="Ning Waikhom <$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')>"
+          set -euo pipefail
+          # cargo-deb takes the maintainer from the crate's first author; no secret is needed here.
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
             mkdir -p "target/${target}/release"
             tar -xzf "dist/flazsh-${TAG}-${target}.tar.gz" -C "target/${target}/release" --strip-components=1
-            cargo deb --no-build -p flazsh --target "$target" --maintainer "$maintainer" --output debs/
+            cargo deb --no-build -p flazsh --target "$target" --output debs/
           done
 
-      - uses: actions/checkout@v5
-        with:
-          repository: ningsuhen/apt
-          ref: gh-pages
-          token: ${{ secrets.APT_TOKEN }}
-          path: apt-repo
-
-      - name: Update and sign the apt indexes
+      - name: Attach the .debs to the release
         env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" debs/*.deb --clobber
+
+      # ningsuhen/apt and its signing key are the owner's to create. Until those secrets
+      # exist this step says so and stops; nothing reaches the apt repo.
+      - name: Publish to the apt repo
+        env:
+          APT_TOKEN: ${{ secrets.APT_TOKEN }}
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
         run: |
+          if [ -z "$APT_TOKEN" ] || [ -z "$APT_SIGNING_KEY" ]; then
+            echo "::notice::APT_TOKEN / APT_SIGNING_KEY are not set: the apt repo publish stays off until the owner creates ningsuhen/apt."
+            exit 0
+          fi
           set -euo pipefail
+          git clone --quiet --depth 1 --branch gh-pages \
+            "https://x-access-token:${APT_TOKEN}@github.com/ningsuhen/apt.git" apt-repo
           mkdir -p apt-repo/pool/main/f/flazsh
           cp debs/*.deb apt-repo/pool/main/f/flazsh/
           cd apt-repo
@@ -238,12 +250,8 @@ jobs:
           gpg --batch --yes -u "$keyid" --clearsign -o dists/stable/InRelease dists/stable/Release
           gpg --batch --yes -u "$keyid" -abs -o dists/stable/Release.gpg dists/stable/Release
           gpg --batch --yes --armor --export "$keyid" > key.asc
-
-      - name: Publish to gh-pages
-        working-directory: apt-repo
-        run: |
           git config user.name "Ning Waikhom"
-          git config user.email "$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')"
+          git config user.email "$(GH_TOKEN="$APT_TOKEN" gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')"
           git add -A
           if git diff --cached --quiet; then
             echo "Repo unchanged"

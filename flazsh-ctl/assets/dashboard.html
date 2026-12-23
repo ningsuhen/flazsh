@@ -1,0 +1,877 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>flazsh · dashboard</title>
+<style>
+*{box-sizing:border-box}
+:root{
+  --bg:#0c0d10;--surf:#15171c;--surf2:#1c1f26;--line:#262a33;--ink:#eceae4;
+  --mute:#a0a6b1;--dim:#8a909b;--acc:#ffb547;--acc-ink:#1a1204;--acc-soft:rgba(255,181,71,.13);
+  --good:#62d6a0;--bad:#ff8273;
+  --ui:-apple-system,Inter,"Segoe UI",system-ui,sans-serif;
+  --disp:ui-rounded,"SF Pro Rounded",-apple-system,Inter,"Segoe UI",system-ui,sans-serif;
+  color-scheme:dark;
+}
+@media (prefers-color-scheme:light){
+  :root{
+    --bg:#f5f3ee;--surf:#fffefc;--surf2:#f8f6f1;--line:#e4dfd4;--ink:#1c1d22;
+    --mute:#5d626c;--dim:#696e78;--acc:#a35d00;--acc-ink:#fff;--acc-soft:rgba(163,93,0,.1);
+    --good:#0f7149;--bad:#b02a1f;color-scheme:light;
+  }
+}
+html{background:var(--bg)}
+body{
+  margin:0;min-height:100vh;font:14px/1.5 var(--ui);color:var(--ink);-webkit-font-smoothing:antialiased;
+  background:radial-gradient(1100px 480px at 88% -12%,var(--acc-soft),transparent 62%);
+}
+body::before{
+  content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;opacity:.45;
+  background-image:radial-gradient(var(--line) 1px,transparent 1px);background-size:24px 24px;
+  -webkit-mask-image:linear-gradient(#000,transparent 65%);mask-image:linear-gradient(#000,transparent 65%);
+}
+.wrap{max-width:1280px;margin:0 auto;padding:20px 24px 72px}
+.ic{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;vertical-align:middle}
+.ic.xs{width:13px;height:13px}
+.kic{width:15px;height:15px;color:var(--acc)}
+button,a{font:inherit}
+button:focus-visible,nav a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+
+/* top bar */
+.top{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:24px}
+.brand{display:flex;align-items:center;gap:10px}
+.mark{width:30px;height:30px;border-radius:9px;background:var(--acc);color:var(--acc-ink);display:grid;place-items:center}
+.name{font:700 18px/1 var(--disp);letter-spacing:-.01em}
+.host{font-size:12px;color:var(--mute);border:1px solid var(--line);border-radius:999px;padding:3px 10px}
+.top-r{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.gen{color:var(--mute);font-size:12px;font-variant-numeric:tabular-nums}
+.live{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--mute);border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-variant-numeric:tabular-nums}
+.pulse{width:7px;height:7px;border-radius:50%;background:var(--good);animation:pulse 2s infinite}
+.live.off{color:var(--dim)}
+.live.off .pulse{background:var(--dim);animation:none}
+@keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--good) 55%,transparent)}70%{box-shadow:0 0 0 7px transparent}100%{box-shadow:0 0 0 0 transparent}}
+.seg{display:inline-flex;background:var(--surf);border:1px solid var(--line);border-radius:10px;padding:3px}
+.seg button{background:none;border:0;border-radius:7px;padding:5px 11px;color:var(--mute);font-size:12px;cursor:pointer;font-variant-numeric:tabular-nums}
+.seg button[aria-pressed="true"]{background:var(--acc);color:var(--acc-ink);font-weight:600}
+
+/* layout */
+.shell{display:grid;grid-template-columns:168px minmax(0,1fr);gap:28px;align-items:start}
+nav{position:sticky;top:20px;display:flex;flex-direction:column;gap:2px}
+nav a{display:flex;align-items:center;gap:9px;color:var(--mute);text-decoration:none;padding:7px 10px;border-radius:9px;font-size:13px;white-space:nowrap}
+nav a:hover{color:var(--ink);background:var(--surf)}
+nav a.on{color:var(--ink);background:var(--surf2);box-shadow:inset 2px 0 0 var(--acc)}
+nav a .ic{width:15px;height:15px}
+@media (max-width:900px){
+  .shell{grid-template-columns:1fr;gap:12px}
+  nav{position:sticky;top:0;z-index:5;flex-direction:row;overflow-x:auto;background:var(--bg);padding:8px 0;margin:0 -24px;padding-left:24px;padding-right:24px}
+}
+@media (max-width:640px){
+  .wrap{padding:16px 16px 56px}
+  /* the nav bleeds to the page edge: match the 16 px padding, or the page scrolls sideways */
+  nav{margin:0 -16px;padding-left:16px;padding-right:16px}
+  /* a cut-off release table fades at the edge: a cue that it scrolls */
+  .rmat-scroll{mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent)}
+}
+.name{margin:0}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.detail code{font:12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--surf2);padding:1px 4px;border-radius:4px}
+
+/* cards and KPIs */
+.card{background:var(--surf);border:1px solid var(--line);border-radius:14px;padding:16px;min-width:0;animation:rise .55s cubic-bezier(.2,.7,.2,1) both;animation-delay:calc(var(--i,0) * 45ms)}
+.card h3{margin:0 0 10px;font:600 13px/1.3 var(--ui);color:var(--mute);display:flex;gap:7px;align-items:center}
+.kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:16px}
+@media (min-width:720px){.kpis{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media (min-width:1200px){.kpis{grid-template-columns:repeat(8,minmax(0,1fr))}}
+.kpi header{display:flex;align-items:flex-start;gap:7px;color:var(--mute);font-size:12px;line-height:1.3;min-height:2.6em}
+.kpi header span{min-width:0}
+.kv{font:600 28px/1.1 var(--disp);font-variant-numeric:tabular-nums;margin:8px 0 6px;letter-spacing:-.02em;white-space:nowrap}
+@media (min-width:1200px){.kv{font-size:24px}.kv small{display:block;margin:2px 0 0}}
+.kv small{font:500 12px var(--ui);color:var(--mute);margin-left:4px;letter-spacing:0}
+.delta{display:inline-flex;align-items:center;gap:4px;font-size:12px;font-variant-numeric:tabular-nums;padding:2px 8px 2px 6px;border-radius:999px;background:color-mix(in srgb,currentColor 13%,transparent);white-space:nowrap}
+.delta.good{color:var(--good)}
+.delta.bad{color:var(--bad)}
+.delta.flat{color:var(--dim)}
+.spark{margin-top:10px}
+
+/* charts */
+.chart{width:100%;height:auto;display:block;overflow:visible;touch-action:none}
+.plot{width:100%}
+.chart .grid{stroke:var(--line);stroke-width:1}
+.chart .ylab,.chart .xlab{fill:var(--dim);font-size:11px;font-variant-numeric:tabular-nums}
+.chart .mark{stroke:var(--dim);stroke-width:1;stroke-dasharray:3 4;opacity:.8}
+.chart .line{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.chart .area{fill:var(--acc);opacity:.11}
+.chart .end{fill:var(--surf);stroke-width:2}
+.chart .s-acc{stroke:var(--acc)}
+.chart .s-mute{stroke:var(--mute);stroke-width:1.5}
+.chart .s-dash{stroke:var(--mute);stroke-width:1.5;stroke-dasharray:4 4}
+.chart .s-bad{stroke:var(--bad)}
+.chart .bar-r{fill:var(--acc);opacity:.8}
+.chart .bar-r.s-mute{fill:var(--mute);opacity:.6}
+.chart .cross{stroke:var(--dim);stroke-width:1}
+.chart .band{fill:var(--acc);opacity:.08}
+.chart .dot{fill:var(--surf);stroke:var(--acc);stroke-width:2}
+.chart .dot.s-mute,.chart .dot.s-dash{stroke:var(--mute)}
+.chart .end.s-mute{stroke:var(--mute)}
+.chart .end.s-dash{stroke:var(--mute)}
+.legend{display:flex;gap:14px;font-size:12px;color:var(--mute);margin:0 0 6px;flex-wrap:wrap}
+.legend span{display:flex;gap:6px;align-items:center}
+.sw{display:inline-block;width:12px;height:3px;border-radius:2px;background:var(--acc);flex:none}
+.sw.s-mute{background:var(--mute)}
+.sw.s-dash{background:repeating-linear-gradient(90deg,var(--mute) 0 4px,transparent 4px 7px)}
+.tip{position:fixed;z-index:20;pointer-events:none;min-width:150px;background:var(--surf2);border:1px solid var(--line);border-radius:10px;padding:8px 10px;box-shadow:0 12px 32px rgba(0,0,0,.32);font-size:12px}
+.tip[hidden]{display:none}
+.tt-h{color:var(--mute);margin-bottom:4px;font-weight:600}
+.tt-row{display:flex;align-items:center;gap:7px;font-variant-numeric:tabular-nums}
+.tt-row span{flex:1;color:var(--mute)}
+.tt-m{color:var(--acc);margin-top:5px;display:flex;gap:5px;align-items:center}
+.empty{color:var(--dim);font-size:13px;padding:22px 0;text-align:center;border:1px dashed var(--line);border-radius:10px}
+
+/* areas */
+.areas{margin-top:16px;padding:18px 18px 10px}
+.areas .sh{margin-bottom:6px}
+.area{all:unset;box-sizing:border-box;display:grid;grid-template-columns:34px minmax(0,1fr) 176px;gap:14px;align-items:center;width:100%;padding:14px 12px;border-radius:12px;cursor:pointer;animation:rise .55s both;animation-delay:calc(var(--i,0) * 60ms + 150ms)}
+.area:hover{background:var(--surf2)}
+.area:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
+.area+.area{border-top:1px solid var(--line)}
+.aic{width:34px;height:34px;border-radius:10px;background:var(--acc-soft);color:var(--acc);display:grid;place-items:center}
+.atxt{display:flex;flex-direction:column;gap:2px;min-width:0}
+.atxt b{font:600 15px/1.3 var(--disp)}
+.detail{color:var(--mute);font-size:13px}
+.action{color:var(--ink);font-size:13px;display:flex;gap:6px;align-items:center}
+.action .ic{color:var(--acc)}
+.ameta{display:flex;flex-direction:column;gap:6px}
+.impact{font:600 13px var(--disp);font-variant-numeric:tabular-nums;text-align:right}
+.bar{display:block;height:6px;background:var(--line);border-radius:99px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--acc);border-radius:99px}
+.trend{font-size:12px;display:flex;gap:4px;align-items:center;justify-content:flex-end;font-variant-numeric:tabular-nums}
+.trend.bad{color:var(--bad)}
+.trend.good{color:var(--good)}
+.trend.flat{color:var(--dim)}
+@media (max-width:640px){
+  .area{grid-template-columns:34px minmax(0,1fr)}
+  .ameta{grid-column:2;flex-direction:row;align-items:center;flex-wrap:wrap}
+  .ameta .bar{flex:1;min-width:90px}
+  .impact,.trend{text-align:left;justify-content:flex-start}
+}
+
+/* sections */
+.sec{margin-top:44px;scroll-margin-top:24px}
+.sh{display:flex;gap:12px;align-items:flex-start;margin-bottom:14px}
+.sh>.ic{width:20px;height:20px;color:var(--acc);margin-top:3px}
+.sh h2{font:650 20px/1.2 var(--disp);margin:0;letter-spacing:-.01em}
+.sh p{margin:2px 0 0;color:var(--mute);font-size:13px}
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.span2{grid-column:1/-1}
+@media (max-width:760px){.grid2{grid-template-columns:minmax(0,1fr)}}
+.funnel .frow{display:grid;grid-template-columns:72px minmax(0,1fr) 64px 58px;gap:10px;align-items:center;margin:10px 0;font-size:13px}
+.frow b{text-align:right;font-variant-numeric:tabular-nums}
+.frow small{color:var(--dim);text-align:right;font-variant-numeric:tabular-nums}
+.trio{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--mute);margin:0 0 6px;font-variant-numeric:tabular-nums}
+.trio b{color:var(--ink);font-weight:600}
+.grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+@media (max-width:900px){.grid3{grid-template-columns:minmax(0,1fr)}}
+.tbl{width:100%;border-collapse:collapse;font-size:13px}
+.tbl th{font-weight:500;color:var(--dim);text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+.tbl td{padding:7px 8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;vertical-align:middle}
+.tbl tr:last-child td{border-bottom:0}
+.tbl .n{text-align:right}
+.tbl code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
+.tbl .bar{width:90px;display:inline-block;vertical-align:middle;margin-left:8px}
+.tbl td .ic{color:var(--acc);margin-right:6px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font-size:12px;border:1px solid var(--line);border-radius:999px;padding:3px 10px;color:var(--mute)}
+.chip b{color:var(--ink);margin-left:5px;font-variant-numeric:tabular-nums}
+.rmat{padding:14px 14px 0}
+.rmat-scroll{overflow-x:auto;padding-bottom:44px;margin-bottom:-44px}
+.mx{border-collapse:separate;border-spacing:4px;width:100%;font-size:13px}
+.mx th{font-weight:500;text-align:left;padding:4px 6px;white-space:nowrap}
+.mx thead th{color:var(--mute);font-size:12px;vertical-align:bottom}
+.mx thead th small{display:block;color:var(--dim);font-size:11px;font-weight:400}
+.mx .mx-b{font:600 14px var(--disp);color:var(--acc)}
+.mx tbody th{color:var(--ink)}
+.mx tbody th .ic{width:14px;height:14px;color:var(--acc);margin-right:7px;vertical-align:-2px}
+.mx td{padding:0;min-width:84px}
+.cell{all:unset;position:relative;box-sizing:border-box;display:block;width:100%;text-align:center;padding:7px 4px;border-radius:8px;font-variant-numeric:tabular-nums;cursor:default}
+.cell.good{color:var(--good);background:color-mix(in srgb,var(--good) 14%,transparent)}
+.cell.bad{color:var(--bad);background:color-mix(in srgb,var(--bad) 14%,transparent)}
+.cell.flat{color:var(--dim);background:var(--surf2)}
+.cell:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+.cell-tip{position:absolute;left:50%;top:calc(100% + 6px);transform:translateX(-50%);z-index:3;background:var(--surf2);border:1px solid var(--line);border-radius:8px;padding:4px 8px;font-size:12px;color:var(--ink);white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .12s}
+.cell:hover .cell-tip,.cell:focus-visible .cell-tip{opacity:1}
+
+@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+/* After the first paint, updates never replay the entrance animation. */
+.calm .card,.calm .area{animation:none}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<!-- Lucide icons (lucide-static 1.75.0), ISC License:
+ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+---
+
+The following Lucide icons are derived from the Feather project:
+
+airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circle, arrow-down-left, arrow-down-right, arrow-down, arrow-left-circle, arrow-left, arrow-right-circle, arrow-right, arrow-up-circle, arrow-up-left, arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down, chevron-left, chevron-right, chevron-up, chevrons-down, chevrons-left, chevrons-right, chevrons-up, circle, clipboard, clock, code, columns, command, compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up, corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair, database, divide-circle, divide-square, dollar-sign, download, external-link, feather, frown, hash, headphones, help-circle, info, italic, key, layout, life-buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize, minimize-2, minus-circle, minus-square, minus, monitor, moon, more-horizontal, more-vertical, move, music, navigation-2, navigation, octagon, pause-circle, percent, plus-circle, plus-square, plus, power, radio, rss, search, server, share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet, target, terminal, trash-2, trash, triangle, tv, type, upload, x-circle, x-octagon, x-square, x, zoom-in, zoom-out
+
+The MIT License (MIT) (for the icons listed above)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none">
+  <symbol id="i-sparkles" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z" /><path d="M20 2v4" /><path d="M22 4h-4" /><circle cx="4" cy="20" r="2" /></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01" /><path d="M12 12h.01" /><path d="M14 8h.01" /><path d="M16 12h.01" /><path d="M18 8h.01" /><path d="M6 8h.01" /><path d="M7 16h10" /><path d="M8 12h.01" /><rect width="20" height="16" x="2" y="4" rx="2" /></symbol>
+  <symbol id="i-undo-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" /></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 14 4-4" /><path d="M3.34 19a10 10 0 1 1 17.32 0" /></symbol>
+  <symbol id="i-git-branch" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6a9 9 0 0 0-9 9V3" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /></symbol>
+  <symbol id="i-circle-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" /><path d="m15 9-6 6" /><path d="m9 9 6 6" /></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" /><circle cx="12" cy="12" r="3" /></symbol>
+  <symbol id="i-memory-stick" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 12v-2" /><path d="M12 18v-2" /><path d="M16 12v-2" /><path d="M16 18v-2" /><path d="M2 11h1.5" /><path d="M20 18v-2" /><path d="M20.5 11H22" /><path d="M4 18v-2" /><path d="M8 12v-2" /><path d="M8 18v-2" /><rect x="2" y="6" width="20" height="10" rx="2" /></symbol>
+  <symbol id="i-wand-sparkles" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72" /><path d="m14 7 3 3" /><path d="M5 6v4" /><path d="M19 14v4" /><path d="M10 2v2" /><path d="M7 8H3" /><path d="M21 16h-4" /><path d="M11 3H9" /></symbol>
+  <symbol id="i-timer" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="10" x2="14" y1="2" y2="2" /><line x1="12" x2="15" y1="14" y2="11" /><circle cx="12" cy="14" r="8" /></symbol>
+  <symbol id="i-search-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m13.5 8.5-5 5" /><path d="m8.5 8.5 5 5" /><circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" /></symbol>
+  <symbol id="i-repeat" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4" /><path d="M3 11v-1a4 4 0 0 1 4-4h14" /><path d="m7 22-4-4 4-4" /><path d="M21 13v1a4 4 0 0 1-4 4H3" /></symbol>
+  <symbol id="i-lightbulb" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5" /><path d="M9 18h6" /><path d="M10 22h4" /></symbol>
+  <symbol id="i-square-terminal" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 11 2-2-2-2" /><path d="M11 13h4" /><rect width="18" height="18" x="3" y="3" rx="2" ry="2" /></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20v2" /><path d="M12 2v2" /><path d="M17 20v2" /><path d="M17 2v2" /><path d="M2 12h2" /><path d="M2 17h2" /><path d="M2 7h2" /><path d="M20 12h2" /><path d="M20 17h2" /><path d="M20 7h2" /><path d="M7 20v2" /><path d="M7 2v2" /><rect x="4" y="4" width="16" height="16" rx="2" /><rect x="8" y="8" width="8" height="8" rx="1" /></symbol>
+  <symbol id="i-tag" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z" /><circle cx="7.5" cy="7.5" r=".5" fill="currentColor" /></symbol>
+  <symbol id="i-trending-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 7h6v6" /><path d="m22 7-8.5 8.5-5-5L2 17" /></symbol>
+  <symbol id="i-trending-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 17h6v-6" /><path d="m22 17-8.5-8.5-5 5L2 7" /></symbol>
+  <symbol id="i-arrow-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7" /><path d="M12 19V5" /></symbol>
+  <symbol id="i-arrow-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></symbol>
+  <symbol id="i-arrow-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></symbol>
+  <symbol id="i-rotate-cw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /></symbol>
+  <symbol id="i-minus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /></symbol>
+  <symbol id="i-list-checks" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5h8" /><path d="M13 12h8" /><path d="M13 19h8" /><path d="m3 17 2 2 4-4" /><path d="m3 7 2 2 4-4" /></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" /><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" /><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /></symbol>
+</svg>
+<script type="application/json" id="data">__FLAZSH_DATA__</script>
+
+<div class="wrap">
+  <header class="top">
+    <div class="brand">
+      <span class="mark"><svg class="ic" aria-hidden="true"><use href="#i-square-terminal"/></svg></span>
+      <h1 class="name">flazsh</h1>
+      <span class="host" id="host"></span>
+    </div>
+    <div class="top-r">
+      <span class="live" id="live" role="status"><i class="pulse" aria-hidden="true"></i><span id="live-text">live</span></span>
+      <span class="gen" id="gen"></span>
+      <div class="seg" role="group" aria-label="Time range" id="range"></div>
+    </div>
+  </header>
+  <div class="shell">
+    <nav aria-label="Sections" id="nav"></nav>
+    <main id="app"></main>
+  </div>
+</div>
+<div class="tip" id="tip" hidden role="tooltip"></div>
+
+<script>
+(() => {
+  let D = JSON.parse(document.getElementById('data').textContent);
+  const RANGES = [7, 30, 90];
+  const state = { range: 30 };
+  const SECTIONS = [
+    { id: 'suggestions', label: 'Suggestions', icon: 'lightbulb' },
+    { id: 'latency', label: 'Latency', icon: 'timer' },
+    { id: 'git', label: 'Git & watch', icon: 'git-branch' },
+    { id: 'shell', label: 'Shell', icon: 'square-terminal' },
+    { id: 'resources', label: 'Resources', icon: 'cpu' },
+    { id: 'releases', label: 'Releases', icon: 'tag' },
+  ];
+  const LAT_NAMES = { context_prep: 'Context prep', refresh: 'Refresh', git_job: 'Git job' };
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  const $ = (sel) => document.querySelector(sel);
+  const esc = (v) => String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  const ic = (name, cls = 'ic') => `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+  const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const dayOf = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+  const shortDay = (s) => { const d = dayOf(s); return `${MON[d.getMonth()]} ${d.getDate()}`; };
+  const ago = (ms) => {
+    const m = Math.round((Date.now() - ms) / 60000);
+    if (m < 1) return 'just now';
+    if (m < 60) return `${m}m ago`;
+    const h = Math.round(m / 60);
+    return h < 48 ? `${h}h ago` : `${Math.round(h / 24)}d ago`;
+  };
+  const isNum = (v) => v != null && Number.isFinite(v);
+  const num = (v, d = 1) => (isNum(v) ? v.toFixed(d) : '—');
+  const pct = (a, b) => (b > 0 ? (a / b) * 100 : null);
+  const median = (xs) => {
+    const v = xs.filter(isNum).sort((a, b) => a - b);
+    if (!v.length) return null;
+    const m = v.length >> 1;
+    return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+  };
+  const span = (a, b) => Array.from({ length: Math.max(0, b - a) }, (_, t) => a + t);
+  const fmtUs = (us) => (us == null ? '—' : us < 1000 ? `${us} µs` : `${+(us / 1000).toFixed(us < 10000 ? 1 : 0)} ms`);
+  const fmtDur = (ms) => (ms < 1000 ? `${Math.round(ms)} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : ms < 3.6e6 ? `${Math.round(ms / 60000)} min` : `${(ms / 3.6e6).toFixed(1)} h`);
+  const fmtImpact = (s) => (s < 60 ? `${Math.round(s)} s/wk` : s < 3600 ? `${(s / 60).toFixed(s < 600 ? 1 : 0)} min/wk` : `${(s / 3600).toFixed(1)} h/wk`);
+  const fmtKpi = (v) => (v == null || !isNum(v) ? '—' : Math.abs(v) >= 100 ? Math.round(v).toLocaleString() : num(v));
+  const fmtAxis = (v) => (Math.abs(v) >= 100 ? Math.round(v).toLocaleString() : num(v));
+  const fmtPct = (v) => (isNum(v) ? `${v.toFixed(1)}%` : '—');
+  const fmtCount = (v) => (isNum(v) ? Math.round(v).toLocaleString() : '—');
+  const fmtMs = (v) => (isNum(v) ? `${v < 10 ? v.toFixed(1) : Math.round(v)} ms` : '—');
+
+  // ---- range and per-render context -------------------------------------------------
+  function windowIdx() {
+    const from = new Date(D.generated_ms);
+    from.setDate(from.getDate() - (state.range - 1));
+    const cut = ymd(from);
+    const idx = [];
+    D.days.forEach((d, i) => { if (d.date >= cut) idx.push(i); });
+    return idx;
+  }
+  function marksFor(dates) {
+    if (!dates.length) return [];
+    return D.releases
+      .map((r) => ({ date: ymd(new Date(r.at_ms)), build: r.build }))
+      .filter((m) => dates[0] <= m.date && m.date <= dates[dates.length - 1])
+      .map((m) => ({ ...m, k: dates.findIndex((x) => x >= m.date) }));
+  }
+  function context() {
+    const idx = windowIdx();
+    const rows = idx.map((i) => D.days[i]);
+    const dates = rows.map((r) => r.date);
+    return { idx, rows, dates, labels: dates.map(shortDay), marks: marksFor(dates) };
+  }
+
+  // ---- charts: hand-rolled SVG drawn at the box's real CSS width (1 unit = 1 px) ----
+  let CH = {};
+  let GEN = {};
+  let seq = 0;
+  const ticks = (n) => (n <= 1 ? [0] : [...new Set([0, Math.floor((n - 1) / 2), n - 1])]);
+  // `name` in report text (program names) renders as code, never as raw backticks.
+  const code = (text) => esc(text).replace(/`([^`]+)`/g, '<code>$1</code>');
+  const empty = (msg) => `<div class="empty">${esc(msg || 'No data in this range')}</div>`;
+  const plot = (id, H, legendHtml = '') => `${legendHtml}<div class="plot" data-id="${id}" style="height:${H}px"></div>`;
+  const wrap = (inner, id, W, H, label) => `<svg class="chart" data-id="${id}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}">${inner}<g class="hov" aria-hidden="true"></g></svg>`;
+  const legend = (series) => `<div class="legend">${series.map((s) => `<span><i class="sw ${s.cls || ''}"></i>${esc(s.name)}</span>`).join('')}</div>`;
+  const fmtBound = (us) => (us >= 1e6 ? `${+(us / 1e6).toFixed(1)} s` : us >= 1000 ? `${+(us / 1000).toFixed(us < 1e4 ? 1 : 0)} ms` : `${us} µs`);
+  // Buckets below 1 ms collapse into one bin; the last bucket is open-ended.
+  function histBins(b) {
+    const bins = [{ label: '<1 ms', v: b.slice(0, 10).reduce((a, c) => a + c, 0) }];
+    for (let i = 10; i < b.length; i++) {
+      const label = i === b.length - 1 ? `≥ ${fmtBound(2 ** (i - 1))}` : `${fmtBound(2 ** (i - 1))}–${fmtBound(2 ** i)}`;
+      bins.push({ label, v: b[i] || 0 });
+    }
+    const first = bins.findIndex((x) => x.v > 0);
+    return first < 0 ? [] : bins.slice(first, bins.findLastIndex((x) => x.v > 0) + 1);
+  }
+  function axes(o, W, H, pl, pr, y, x, lo, hi, xt) {
+    let s = '';
+    // A count axis (every value an integer) gets distinct integer ticks, never 1, 1, 0, 0.
+    const vals = (o.series || [{ values: o.values || [] }]).flatMap((r) => r.values).filter(isNum);
+    const ints = vals.length > 0 && vals.every(Number.isInteger);
+    const raw = [0, 1, 2, 3].map((t) => lo + ((hi - lo) * t) / 3);
+    const yt = ints ? [...new Set(raw.map(Math.round))] : raw;
+    for (const v of yt) {
+      s += `<line class="grid" x1="${pl}" x2="${W - pr}" y1="${y(v)}" y2="${y(v)}"/><text class="ylab" x="${pl - 6}" y="${y(v) + 4}" text-anchor="end">${esc(o.fmt(v))}</text>`;
+    }
+    const n = o.labels.length;
+    xt.forEach((i) => {
+      // Bar labels sit centred under their bar: edge anchors let two neighbours meet.
+      const anchor = o.centered ? 'middle' : i === 0 ? 'start' : i === n - 1 ? 'end' : 'middle';
+      s += `<text class="xlab" x="${x(i)}" y="${H - 5}" text-anchor="${anchor}">${esc(o.labels[i])}</text>`;
+    });
+    return s;
+  }
+  const marksSvg = (o, x, pt, H, pb) => (o.marks || []).map((m) => `<line class="mark" x1="${x(m.k)}" x2="${x(m.k)}" y1="${pt}" y2="${H - pb}"><title>build ${esc(m.build)}</title></line>`).join('');
+
+  function lineChart(o) {
+    const vals = o.series.flatMap((s) => s.values).filter(isNum);
+    // All zeros is no data (a flat line at 0 with ticks 1, 1, 0, 0 says nothing).
+    if (!o.labels.length || !vals.some((v) => v !== 0)) return empty(o.empty);
+    const mini = !!o.mini;
+    const H = o.h || (mini ? 40 : 170);
+    const id = `c${++seq}`;
+    GEN[id] = (W) => lineSvg(o, id, W, H, mini);
+    return plot(id, H, mini ? '' : legend(o.series));
+  }
+  function lineSvg(o, id, W, H, mini) {
+    const n = o.labels.length;
+    const vals = o.series.flatMap((s) => s.values).filter(isNum);
+    const pl = mini ? 2 : 42, pr = mini ? 2 : 10, pt = mini ? 4 : 10, pb = mini ? 3 : 22;
+    const lo = Math.min(0, ...vals);
+    let hi = Math.max(...vals);
+    if (hi <= lo) hi = lo + 1;
+    const step = n > 1 ? (W - pl - pr) / (n - 1) : 0;
+    const x0 = n > 1 ? pl : pl + (W - pl - pr) / 2;
+    const x = (i) => x0 + i * step;
+    const y = (v) => pt + (H - pt - pb) * (1 - (v - lo) / (hi - lo));
+    CH[id] = { ...o, W, H, pt, pb, x0, step, n, y, bar: false };
+    const xt = mini ? [] : n <= 8 ? [...Array(n).keys()] : ticks(n);
+    let svg = mini ? '' : axes(o, W, H, pl, pr, y, x, lo, hi, xt);
+    svg += marksSvg(o, x, pt, H, pb);
+    o.series.forEach((s, si) => {
+      let d = '', pen = true, first = -1, last = -1;
+      s.values.forEach((v, i) => {
+        if (!isNum(v)) { pen = true; return; }
+        d += `${pen ? 'M' : 'L'}${x(i).toFixed(1)} ${y(v).toFixed(1)}`;
+        pen = false;
+        if (first < 0) first = i;
+        last = i;
+      });
+      if (!d) return;
+      if (si === 0) svg += `<path class="area" d="${d}L${x(last).toFixed(1)} ${H - pb}L${x(first).toFixed(1)} ${H - pb}Z"/>`;
+      svg += `<path class="line ${s.cls || ''}" d="${d}"/>`;
+      svg += `<circle class="end ${s.cls || ''}" cx="${x(last).toFixed(1)}" cy="${y(s.values[last]).toFixed(1)}" r="${mini ? 2.5 : 3.2}"/>`;
+    });
+    return wrap(svg, id, W, H, o.label || 'Chart');
+  }
+  function barChart(o) {
+    if (!o.labels.length || !o.values.some((v) => isNum(v) && v > 0)) return empty(o.empty);
+    const H = o.h || 150;
+    const id = `c${++seq}`;
+    GEN[id] = (W) => barSvg(o, id, W, H);
+    return plot(id, H);
+  }
+  function barSvg(o, id, W, H) {
+    const n = o.labels.length;
+    const pl = 42, pr = 10, pt = 10, pb = 22;
+    const hi = Math.max(...o.values.filter(isNum), 1);
+    const step = (W - pl - pr) / n;
+    const x0 = pl + step / 2;
+    const x = (i) => x0 + i * step;
+    const y = (v) => pt + (H - pt - pb) * (1 - v / hi);
+    const series = [{ name: o.name || 'Value', values: o.values, cls: o.cls || '' }];
+    CH[id] = { ...o, series, W, H, pt, pb, x0, step, n, y, bar: true };
+    // Labels only when the widest fits its bar (~6.5 px a character); else the tooltip names
+    // each range. A fixed 70 px let `8.2 ms–16 ms` print over its neighbour.
+    const widest = Math.max(...o.labels.map((l) => String(l).length));
+    const xt = step >= widest * 6.5 + 8 ? [...Array(n).keys()] : [];
+    let svg = axes({ ...o, centered: true }, W, H, pl, pr, y, x, 0, hi, xt);
+    svg += marksSvg(o, x, pt, H, pb);
+    const bw = step * 0.62;
+    o.values.forEach((v, i) => {
+      if (!isNum(v) || v <= 0) return;
+      const yy = y(v);
+      svg += `<rect class="bar-r ${o.cls || ''}" x="${(x(i) - bw / 2).toFixed(1)}" y="${yy.toFixed(1)}" width="${bw.toFixed(1)}" height="${(H - pb - yy).toFixed(1)}" rx="3"/>`;
+    });
+    return wrap(svg, id, W, H, o.label || 'Bar chart');
+  }
+  // Every plot is drawn at its measured width, so text stays 11 px and never scales.
+  // A plot is redrawn only when its picture changed: same width and data leave it alone.
+  function fit() {
+    document.querySelectorAll('.plot').forEach((p) => {
+      const w = Math.floor(p.getBoundingClientRect().width);
+      if (w < 60 || !GEN[p.dataset.id]) return;
+      const svg = GEN[p.dataset.id](w);
+      if (p.__svg === svg) return;
+      p.__svg = svg;
+      p.innerHTML = svg;
+    });
+  }
+  let raf = 0;
+  new ResizeObserver(() => { cancelAnimationFrame(raf); raf = requestAnimationFrame(fit); }).observe(document.getElementById('app'));
+
+  const tip = $('#tip');
+  function clearHover() {
+    document.querySelectorAll('.hov').forEach((h) => { h.innerHTML = ''; });
+    tip.hidden = true;
+  }
+  function onHover(e) {
+    const svg = e.target.closest && e.target.closest('svg.chart');
+    const g = svg && CH[svg.dataset.id];
+    if (!g) return clearHover();
+    const r = svg.getBoundingClientRect();
+    const px = ((e.clientX - r.left) / r.width) * g.W;
+    const i = g.step > 0 ? Math.round((px - g.x0) / g.step) : 0;
+    if (!(i >= 0 && i < g.n)) return clearHover();
+    const cx = g.x0 + i * g.step;
+    let inner = '';
+    if (g.bar) {
+      inner = `<rect class="band" x="${(cx - g.step / 2).toFixed(1)}" y="${g.pt}" width="${g.step.toFixed(1)}" height="${g.H - g.pt - g.pb}"/>`;
+    } else {
+      inner = `<line class="cross" x1="${cx.toFixed(1)}" x2="${cx.toFixed(1)}" y1="${g.pt}" y2="${g.H - g.pb}"/>`;
+      g.series.forEach((s) => {
+        const v = s.values[i];
+        if (isNum(v)) inner += `<circle class="dot ${s.cls || ''}" cx="${cx.toFixed(1)}" cy="${g.y(v).toFixed(1)}" r="3.5"/>`;
+      });
+    }
+    svg.querySelector('.hov').innerHTML = inner;
+    const rows = g.series
+      .filter((s) => isNum(s.values[i]))
+      .map((s) => `<div class="tt-row"><i class="sw ${esc(s.cls || '')}"></i><span>${esc(s.name)}</span><b>${esc(g.fmt(s.values[i]))}</b></div>`)
+      .join('');
+    const marks = (g.marks || []).filter((m) => m.k === i).map((m) => `<div class="tt-m">${ic('tag', 'ic xs')} build ${esc(m.build)}</div>`).join('');
+    tip.innerHTML = `<div class="tt-h">${esc(g.labels[i])}</div>${rows}${marks}`;
+    tip.hidden = false;
+    const left = Math.min(e.clientX + 14, window.innerWidth - tip.offsetWidth - 8);
+    tip.style.left = `${Math.max(8, left)}px`;
+    tip.style.top = `${e.clientY + 14}px`;
+  }
+  let lastMove = null;
+  document.addEventListener('pointermove', (e) => { lastMove = { x: e.clientX, y: e.clientY }; onHover(e); });
+  document.addEventListener('pointerout', (e) => { if (!e.relatedTarget) { lastMove = null; clearHover(); } });
+
+  // ---- KPI strip --------------------------------------------------------------------
+  function kpiCard(k, i, ctx) {
+    const values = ctx.idx.map((j) => (k.series && isNum(k.series[j]) ? k.series[j] : null));
+    const prev = k.previous;
+    const change = isNum(prev) && prev !== 0 ? ((k.value - prev) / Math.abs(prev)) * 100 : null;
+    const flat = change == null || Math.abs(change) < 0.5;
+    const good = !flat && (k.good === 'up') === (k.value > prev);
+    const cls = flat ? 'flat' : good ? 'good' : 'bad';
+    const arrow = flat ? 'minus' : k.value > prev ? 'arrow-up' : 'arrow-down';
+    const unit = k.unit ? ` <small>${esc(k.unit)}</small>` : '';
+    // No data at all (no non-zero series value, no non-zero prior week): a dash, not 0.0.
+    const nonzero = (v) => isNum(v) && v !== 0;
+    const none = !nonzero(k.previous) && k.series.every((v) => !nonzero(v));
+    const spark = lineChart({
+      labels: ctx.labels, marks: ctx.marks, mini: true, label: `${k.label} trend`,
+      fmt: fmtAxis, empty: 'no data',
+      series: [{ name: k.label, values, cls: 's-acc' }],
+    });
+    return `<article class="card kpi" style="--i:${i}">
+      <header>${ic(k.icon, 'ic kic')}<span>${esc(k.label)}</span></header>
+      <div class="kv">${none ? '—' : fmtKpi(k.value)}${unit}</div>
+      <div class="delta ${cls}" title="vs the 7 days before">${ic(arrow, 'ic xs')}${change == null ? 'no prior data' : `<span class="sr">${flat ? 'about level' : k.value > prev ? 'up' : 'down'} </span>${Math.abs(change).toFixed(1)}%`}</div>
+      <div class="spark">${spark}</div>
+    </article>`;
+  }
+
+  function areasBlock() {
+    if (!D.areas.length) return empty('Nothing above the impact floor.');
+    const top = Math.max(1, ...D.areas.map((a) => a.impact_s_week));
+    return D.areas.map((a, i) => {
+      const t = a.trend;
+      const worse = isNum(t) && t > 0.02;
+      const better = isNum(t) && t < -0.02;
+      const tcls = worse ? 'bad' : better ? 'good' : 'flat';
+      const tarrow = worse ? 'trending-up' : better ? 'trending-down' : 'minus';
+      const tlabel = isNum(t) ? `${t > 0 ? '+' : ''}${(t * 100).toFixed(0)}% w/w` : 'no trend';
+      return `<button class="area" data-sec="${esc(a.section)}" style="--i:${i}" aria-label="${esc(a.title)}, go to ${esc(a.section)}">
+        <span class="aic">${ic(a.icon)}</span>
+        <span class="atxt"><b>${esc(a.title)}</b><span class="detail">${code(a.detail)}</span><span class="action">${ic('arrow-right', 'ic xs')}${esc(a.action)}</span></span>
+        <span class="ameta">
+          <span class="impact">${fmtImpact(a.impact_s_week)}</span>
+          <span class="bar"><i style="width:${((a.impact_s_week / top) * 100).toFixed(1)}%"></i></span>
+          <span class="trend ${tcls}">${ic(tarrow, 'ic xs')}${tlabel}</span>
+        </span>
+      </button>`;
+    }).join('');
+  }
+
+  // ---- sections ---------------------------------------------------------------------
+  const card = (title, body, cls = '', icon = '') => `<div class="card ${cls}"><h3>${icon ? ic(icon) : ''}${esc(title)}</h3>${body}</div>`;
+  const section = (id, icon, title, sub, body) => `<section class="sec" id="${id}" aria-labelledby="${id}-h">
+    <header class="sh">${ic(icon)}<div><h2 id="${id}-h">${esc(title)}</h2><p>${esc(sub)}</p></div></header>
+    <div class="grid2">${body}</div>
+  </section>`;
+
+  function suggestionsSec(ctx) {
+    const { rows, labels, marks } = ctx;
+    const col = (f) => rows.map(f);
+    const sum = (f) => rows.reduce((a, r) => a + f(r), 0);
+    const eligible = sum((r) => r.eligible), shown = sum((r) => r.shown), useful = sum((r) => r.useful);
+    const top = Math.max(eligible, 1);
+    const frow = (name, v) => `<div class="frow"><span>${name}</span><span class="bar"><i style="width:${((v / top) * 100).toFixed(1)}%"></i></span><b>${fmtCount(v)}</b><small>${fmtPct(pct(v, eligible))}</small></div>`;
+    const funnel = `<div class="funnel">${frow('Eligible', eligible)}${frow('Shown', shown)}${frow('Useful', useful)}</div>`;
+    const body = [
+      card('Suggestions per day', lineChart({
+        labels, marks, fmt: fmtCount, label: 'Suggestions per day',
+        series: [
+          { name: 'Shown', values: col((r) => r.shown), cls: 's-mute' },
+          { name: 'Useful', values: col((r) => r.useful), cls: 's-acc' },
+          { name: 'Corrections', values: col((r) => r.corrections), cls: 's-dash' },
+        ],
+      }), 'span2', 'lightbulb'),
+      card('Accept rate, useful over shown', lineChart({
+        labels, marks, fmt: fmtPct, label: 'Accept rate per day',
+        series: [{ name: 'Accept rate', values: col((r) => pct(r.useful, r.shown)), cls: 's-acc' }],
+      })),
+      card('Funnel, range total', funnel),
+    ].join('');
+    return section('suggestions', 'lightbulb', 'Suggestions', 'Shown, accepted and corrected, day by day', body);
+  }
+
+  function latencySec(ctx) {
+    const { rows, labels, marks } = ctx;
+    const ms = (us) => (isNum(us) ? us / 1000 : null);
+    const trend = card('Context prep, p50 and p95', lineChart({
+      labels, marks, fmt: fmtMs, label: 'Context prep latency per day',
+      series: [
+        { name: 'p50', values: rows.map((r) => ms(r.prompt_p50_us)), cls: 's-mute' },
+        { name: 'p95', values: rows.map((r) => ms(r.prompt_p95_us)), cls: 's-acc' },
+      ],
+    }), 'span2', 'timer');
+    const hists = D.latency.map((L) => {
+      const bins = histBins(L.buckets);
+      const trio = `<div class="trio"><span>p50 <b>${fmtUs(L.p50_us)}</b></span><span>p95 <b>${fmtUs(L.p95_us)}</b></span><span>p99 <b>${fmtUs(L.p99_us)}</b></span></div>`;
+      const hist = bins.length
+        ? barChart({ labels: bins.map((b) => b.label), values: bins.map((b) => b.v), fmt: fmtCount, name: 'Samples', label: `${LAT_NAMES[L.name] || L.name} histogram` })
+        : empty('No samples');
+      return card(LAT_NAMES[L.name] || L.name, trio + hist);
+    }).join('');
+    return section('latency', 'timer', 'Latency', 'Context prep and refresh, p50 and p95 over the range',
+      `${trend}<div class="span2 grid3">${hists}</div>`);
+  }
+
+  function gitSec(ctx) {
+    const { rows, labels, marks } = ctx;
+    const worktrees = D.worktrees.length
+      ? `<table class="tbl"><thead><tr><th>Worktree</th><th class="n">Jobs</th><th class="n">Time</th></tr></thead><tbody>${D.worktrees
+          .map((w) => `<tr><td><code>${esc(w.label)}</code></td><td class="n">${fmtCount(w.jobs)}</td><td class="n">${num(w.seconds)} s</td></tr>`)
+          .join('')}</tbody></table>`
+      : empty('No worktree jobs in the latest boot');
+    const body = [
+      card('Git job seconds per day', barChart({ labels, marks, values: rows.map((r) => r.git_seconds), fmt: (v) => `${num(v)} s`, name: 'Git seconds', label: 'Git seconds per day' }), 'span2', 'git-branch'),
+      card('Watch restarts per day', barChart({ labels, marks, values: rows.map((r) => r.watch_restarts), fmt: fmtCount, name: 'Restarts', cls: 's-mute', label: 'Watch restarts per day' }), '', 'eye'),
+      card('Worktrees, latest boot', worktrees, '', 'layers'),
+    ].join('');
+    return section('git', 'git-branch', 'Git & watch', 'Background git work and file-watch restarts', body);
+  }
+
+  function shellSec(ctx) {
+    const { rows, labels, marks } = ctx;
+    const programs = D.programs.slice().sort((a, b) => b.runs - a.runs).slice(0, 12);
+    const table = programs.length
+      ? `<table class="tbl"><thead><tr><th>Program</th><th class="n">Runs</th><th class="n">Failed</th><th class="n">Time</th></tr></thead><tbody>${programs
+          .map((p) => `<tr><td><code>${esc(p.program)}</code></td><td class="n">${fmtCount(p.runs)}</td><td class="n">${fmtPct(pct(p.failures, p.runs))}</td><td class="n">${fmtDur(p.total_ms)}</td></tr>`)
+          .join('')}</tbody></table>`
+      : empty();
+    const missing = D.programs.filter((p) => p.not_found > 0).sort((a, b) => b.not_found - a.not_found);
+    const notFound = missing.length
+      ? `<div class="chips">${missing.map((p) => `<span class="chip"><code>${esc(p.program)}</code><b>${fmtCount(p.not_found)}</b></span>`).join('')}</div>`
+      : empty('Nothing was “not found” in this range');
+    const body = [
+      card('Failure rate per day', lineChart({
+        labels, marks, fmt: fmtPct, label: 'Failure rate per day',
+        series: [{ name: 'Failed', values: rows.map((r) => pct(r.failures, r.commands)), cls: 's-acc' }],
+      }), 'span2', 'circle-x'),
+      card('Programs, whole range', table, '', 'square-terminal'),
+      card('Command not found', notFound, '', 'search-x'),
+    ].join('');
+    return section('shell', 'square-terminal', 'Shell', 'Failure rate, programs and missing commands', body);
+  }
+
+  function resourcesSec(ctx) {
+    const { rows, labels, marks } = ctx;
+    const body = [
+      card('Memory footprint, daily peak', lineChart({
+        labels, marks, fmt: (v) => `${Math.round(v)} MB`, label: 'Memory footprint per day',
+        series: [{ name: 'Peak MB', values: rows.map((r) => (isNum(r.footprint_kb_max) ? r.footprint_kb_max / 1024 : null)), cls: 's-acc' }],
+      }), 'span2', 'memory-stick'),
+      card('Daemon restarts per day', barChart({ labels, marks, values: rows.map((r) => r.daemon_restarts), fmt: fmtCount, name: 'Restarts', cls: 's-mute', label: 'Daemon restarts per day' }), '', 'rotate-cw'),
+    ].join('');
+    return section('resources', 'cpu', 'Resources', 'Daemon memory and restarts', body);
+  }
+
+  // One matrix: KPIs down, builds across (newest first). Cells are the median change;
+  // hover or focus shows before → after.
+  function releasesSec() {
+    const dates = D.days.map((d) => d.date);
+    const rels = D.releases
+      .map((rel) => {
+        const d = ymd(new Date(rel.at_ms));
+        return { rel, d, k: dates.findIndex((x) => x >= d) };
+      })
+      .sort((a, b) => b.rel.at_ms - a.rel.at_ms);
+    if (!rels.length) return section('releases', 'tag', 'Releases', 'Each build against the days either side of it', empty('No build changes in the data'));
+    const head = rels.map(({ rel, d }) => `<th scope="col"><span class="mx-b">${esc(rel.build)}</span><small>${shortDay(d)}</small></th>`).join('');
+    const lines = D.kpis.map((kpi) => {
+      const series = kpi.series || [];
+      const cells = rels.map(({ rel, k }) => {
+        const before = median(span(k - 3, k).map((j) => series[j]));
+        const after = median(span(k, k + 3).map((j) => series[j]));
+        const ch = isNum(before) && isNum(after) && before !== 0 ? ((after - before) / Math.abs(before)) * 100 : null;
+        const flat = ch == null || Math.abs(ch) < 0.5;
+        const good = !flat && (kpi.good === 'up') === (after > before);
+        const cls = flat ? 'flat' : good ? 'good' : 'bad';
+        const r = ch == null ? null : Math.abs(ch).toFixed(1);
+        const label = ch == null ? '—' : r === '0.0' ? '0.0%' : `${ch > 0 ? '+' : '−'}${r}%`;
+        const pair = `${fmtKpi(before)} → ${fmtKpi(after)}${kpi.unit ? ` ${kpi.unit}` : ''}`;
+        return `<td><button type="button" class="cell ${cls}" aria-label="${esc(`${kpi.label}, build ${rel.build}: ${pair}`)}">${label}<span class="cell-tip" aria-hidden="true">${esc(pair)}</span></button></td>`;
+      }).join('');
+      return `<tr><th scope="row">${ic(kpi.icon)}${esc(kpi.label)}</th>${cells}</tr>`;
+    }).join('');
+    const matrix = `<div class="card span2 rmat"><div class="rmat-scroll"><table class="mx">
+      <thead><tr><th scope="col">KPI<small>median, 3 days either side</small></th>${head}</tr></thead>
+      <tbody>${lines}</tbody></table></div></div>`;
+    return section('releases', 'tag', 'Releases', 'Each build against the days either side of it', matrix);
+  }
+
+  // ---- page -------------------------------------------------------------------------
+  function render() {
+    CH = {};
+    GEN = {};
+    seq = 0;
+    const ctx = context();
+    $('#host').textContent = D.host_label;
+    $('#gen').textContent = `since ${D.since} · generated ${ago(D.generated_ms)}`;
+    patch($('#range'), RANGES.map((r) => `<button type="button" data-range="${r}" aria-pressed="${r === state.range}">${r} days</button>`).join(''));
+    patch($('#app'), [
+      `<section class="kpis" aria-label="Key figures">${D.kpis.map((k, i) => kpiCard(k, i, ctx)).join('')}</section>`,
+      `<section class="card areas" aria-labelledby="areas-h"><header class="sh">${ic('list-checks')}<div><h2 id="areas-h">Areas of improvement</h2><p>Ranked by seconds lost per week</p></div></header>${areasBlock()}</section>`,
+      suggestionsSec(ctx), latencySec(ctx), gitSec(ctx), shellSec(ctx), resourcesSec(ctx), releasesSec(),
+    ].join(''));
+    fit();
+    observeSections();
+    document.body.classList.add('calm');
+  }
+
+  // Updates change only what differs, so scroll, selection and focus survive a refresh.
+  function patch(root, html) {
+    if (!root.firstChild) {
+      root.innerHTML = html;
+      return;
+    }
+    const next = document.createElement(root.tagName);
+    next.innerHTML = html;
+    morphChildren(root, next);
+  }
+  function morphChildren(from, to) {
+    const old = [...from.childNodes];
+    const neu = [...to.childNodes];
+    neu.forEach((t, i) => {
+      const f = old[i];
+      if (!f) from.appendChild(t);
+      else if (f.nodeType !== t.nodeType || f.nodeName !== t.nodeName) from.replaceChild(t, f);
+      else if (f.nodeType !== 1) { if (f.nodeValue !== t.nodeValue) f.nodeValue = t.nodeValue; }
+      else morph(f, t);
+    });
+    old.slice(neu.length).forEach((f) => f.remove());
+  }
+  function morph(from, to) {
+    // A plot's drawing belongs to fit(); only a different chart replaces the element.
+    if (from.classList.contains('plot')) {
+      if (from.dataset.id !== to.dataset.id) from.replaceWith(to);
+      return;
+    }
+    [...from.attributes].forEach((a) => { if (!to.hasAttribute(a.name)) from.removeAttribute(a.name); });
+    [...to.attributes].forEach((a) => { if (from.getAttribute(a.name) !== a.value) from.setAttribute(a.name, a.value); });
+    morphChildren(from, to);
+  }
+
+  let io = null;
+  function observeSections() {
+    if (io) io.disconnect();
+    io = new IntersectionObserver((entries) => {
+      entries.forEach((e) => {
+        if (!e.isIntersecting) return;
+        markNav(e.target.id);
+      });
+    }, { rootMargin: '-35% 0px -55% 0px' });
+    document.querySelectorAll('.sec').forEach((s) => io.observe(s));
+  }
+  // Light the active section; on the horizontal (narrow) nav, scroll its link into view.
+  function markNav(id) {
+    document.querySelectorAll('#nav a').forEach((a) => {
+      const on = a.dataset.sec === id;
+      a.classList.toggle('on', on);
+      if (on && a.parentElement.scrollWidth > a.parentElement.clientWidth) {
+        a.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    });
+  }
+  // Above the first section nothing is active: the nav must not keep the last one lit.
+  window.addEventListener('scroll', () => {
+    const first = document.querySelector('.sec');
+    if (first && first.getBoundingClientRect().top > window.innerHeight * 0.35) markNav(null);
+  }, { passive: true });
+
+  document.addEventListener('click', (e) => {
+    const range = e.target.closest('[data-range]');
+    if (range) {
+      state.range = Number(range.dataset.range);
+      render();
+      return;
+    }
+    const jump = e.target.closest('[data-sec]');
+    if (jump) {
+      const target = document.getElementById(jump.dataset.sec);
+      if (target) {
+        e.preventDefault();
+        const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        target.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+      }
+    }
+  });
+
+  // ---- live: poll the data every 10 s while the tab is visible -----------------
+  let lastOk = Date.now();
+  let online = true;
+  // Live only while the daemon answers: with it down the page serves stored data only.
+  function setOnline(ok) {
+    online = ok;
+    $('#live').classList.toggle('off', !ok || !D.daemon_live);
+    if (!ok) $('#live-text').textContent = 'offline · rerun flazsh-ctl dashboard';
+    else tickLabel();
+  }
+  function tickLabel() {
+    if (!online) return;
+    const age = `updated ${Math.max(0, Math.round((Date.now() - lastOk) / 1000))}s ago`;
+    $('#live-text').textContent = D.daemon_live ? `live · ${age}` : `stored data only · daemon not running · ${age}`;
+  }
+  async function refresh() {
+    if (document.hidden) return;
+    try {
+      const res = await fetch('data', { cache: 'no-store' });
+      if (!res.ok) throw new Error(String(res.status));
+      const next = await res.json();
+      lastOk = Date.now();
+      const same = JSON.stringify({ ...next, generated_ms: 0 }) === JSON.stringify({ ...D, generated_ms: 0 });
+      D = next;
+      setOnline(true);
+      $('#gen').textContent = `since ${D.since} · generated ${ago(D.generated_ms)}`;
+      if (same) return;
+      render();
+      // The pointer may now sit over a freshly drawn chart: show its tooltip again.
+      if (lastMove) {
+        const target = document.elementFromPoint(lastMove.x, lastMove.y);
+        if (target) onHover({ clientX: lastMove.x, clientY: lastMove.y, target });
+      }
+    } catch (_) {
+      setOnline(false);
+    }
+  }
+  setOnline(true);
+  setInterval(refresh, 10000);
+  setInterval(tickLabel, 1000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+
+  $('#nav').innerHTML = SECTIONS.map((s) => `<a href="#${s.id}" data-sec="${s.id}">${ic(s.icon)}<span>${esc(s.label)}</span></a>`).join('');
+  render();
+})();
+</script>
+</body>
+</html>

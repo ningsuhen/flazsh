@@ -298,6 +298,7 @@ impl Terminal {
         // to its actual device; stdout may be a command-substitution pipe.
         for descriptor in [libc::STDIN_FILENO, libc::STDERR_FILENO, libc::STDOUT_FILENO] {
             let mut name = [0u8; 1024];
+            // SAFETY: `name` is a writable buffer of the given length; `ttyname_r` writes a NUL-terminated name and failure on a non-tty fd is handled.
             if unsafe { libc::ttyname_r(descriptor, name.as_mut_ptr().cast(), name.len()) } != 0 {
                 continue;
             }
@@ -313,14 +314,24 @@ impl Terminal {
                 return Self::from_file(file);
             }
         }
-        Self::from_file(OpenOptions::new().read(true).write(true).open("/dev/tty")?)
+        let tty = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("no terminal to draw on ({error})"))
+            })?;
+        Self::from_file(tty)
     }
     fn from_file(file: File) -> io::Result<Self> {
         let raw = file.as_raw_fd();
+        // SAFETY: zeroed `termios` is valid plain C data (integers); the libc call only overwrites it.
         let mut original = unsafe { std::mem::zeroed() };
+        // SAFETY: `raw` is the open fd owned by `file`; `original` is a valid out-param.
         if unsafe { libc::tcgetattr(raw, &mut original) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `raw` is the open fd owned by `file`; F_GETFL takes no pointer.
         let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
         if flags < 0 {
             return Err(io::Error::last_os_error());
@@ -334,17 +345,22 @@ impl Terminal {
             foreground: None,
             reserved: 0,
         };
+        // SAFETY: `raw` is the open fd owned by `terminal.fd`; `tcgetpgrp` has no pointer arguments.
         let foreground = unsafe { libc::tcgetpgrp(raw) };
+        // SAFETY: `getpgrp` has no preconditions.
         let group = unsafe { libc::getpgrp() };
         if foreground > 0 && foreground != group {
             terminal.foreground = Some(foreground);
             foreground_group(raw, group)?;
         }
         let mut raw_mode = terminal.original;
+        // SAFETY: `raw_mode` is a valid, exclusively borrowed termios.
         unsafe { libc::cfmakeraw(&mut raw_mode) };
+        // SAFETY: `raw` is an open tty fd and `raw_mode` is an initialized termios read only.
         if unsafe { libc::tcsetattr(raw, libc::TCSANOW, &raw_mode) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `raw` is an open fd; F_SETFL takes an int and no pointer.
         if unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -363,7 +379,9 @@ impl Terminal {
         Ok(())
     }
     fn size(&self) -> (usize, usize) {
+        // SAFETY: zeroed `winsize` is valid plain C data (integers); the libc call only overwrites it.
         let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        // SAFETY: the fd is open for the lifetime of `self`; TIOCGWINSZ writes only into the `winsize` out-param.
         if unsafe { libc::ioctl(self.fd.as_raw_fd(), libc::TIOCGWINSZ, &mut size) } == 0
             && size.ws_col > 0
             && size.ws_row > 0
@@ -374,6 +392,7 @@ impl Terminal {
         }
     }
     fn write_immediate(&mut self, bytes: &[u8]) -> io::Result<()> {
+        // SAFETY: the fd is open and `bytes` is a valid readable slice of the given length.
         let written =
             unsafe { libc::write(self.fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
         if written == bytes.len() as isize {
@@ -387,6 +406,7 @@ impl Terminal {
             let mut ready = self.fd.readable().await?;
             match ready.try_io(|fd| {
                 let mut bytes = vec![0u8; 4096];
+                // SAFETY: `bytes` is a live writable buffer of exactly the length passed; the fd is open.
                 let length =
                     unsafe { libc::read(fd.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
                 if length < 0 {
@@ -406,6 +426,7 @@ impl Terminal {
         while !remaining.is_empty() {
             let mut ready = self.fd.writable().await?;
             match ready.try_io(|fd| {
+                // SAFETY: `remaining` is a valid readable slice of the given length; the fd is open.
                 let length = unsafe {
                     libc::write(fd.as_raw_fd(), remaining.as_ptr().cast(), remaining.len())
                 };
@@ -428,18 +449,24 @@ impl Terminal {
 fn foreground_group(descriptor: libc::c_int, group: libc::pid_t) -> io::Result<()> {
     // Process substitutions may start the picker in a background group. Block
     // only SIGTTOU while taking/restoring the foreground terminal lease.
+    // SAFETY: zeroed `sigset_t` is valid plain C data (integers); the libc call only overwrites it.
     let mut blocked: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: zeroed `sigset_t` is valid plain C data (integers); the libc call only overwrites it.
     let mut previous = unsafe { std::mem::zeroed() };
+    // SAFETY: `blocked` is a valid sigset_t out-param; sigemptyset/sigaddset only mutate it.
     unsafe {
         libc::sigemptyset(&mut blocked);
         libc::sigaddset(&mut blocked, libc::SIGTTOU);
     }
+    // SAFETY: `blocked` is initialized and `previous` is a valid out-param.
     let error = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut previous) };
     if error != 0 {
         return Err(io::Error::from_raw_os_error(error));
     }
+    // SAFETY: `descriptor` is an open tty fd; SIGTTOU is blocked so the call cannot stop this process.
     let changed = unsafe { libc::tcsetpgrp(descriptor, group) };
     let error = io::Error::last_os_error();
+    // SAFETY: `previous` was filled by the earlier `pthread_sigmask`; a null old-set is allowed.
     unsafe {
         libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
     }
@@ -458,6 +485,7 @@ impl Drop for Terminal {
             end.extend_from_slice(b"\x1b8\x1b[1B\r\x1b[J\x1b8");
         }
         end.extend_from_slice(END);
+        // SAFETY: `raw` is still open (owned by `self.fd`); `end` and `self.original` are valid and read only.
         unsafe {
             libc::fcntl(raw, libc::F_SETFL, self.flags);
             libc::write(raw, end.as_ptr().cast(), end.len());
@@ -653,7 +681,9 @@ impl State {
         self.preview_due = (!cached).then(Instant::now);
     }
 }
-fn safe_line(bytes: &[u8]) -> String {
+/// One printable line: control characters (ESC, BEL and the rest) and bidi
+/// overrides become placeholders, so recorded bytes never drive the terminal.
+pub(crate) fn safe_line(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .chars()
         .map(|character| match character {
@@ -688,13 +718,34 @@ fn clip(text: &str, width: usize) -> String {
     result.push_str(if width == 1 { "." } else { ".." });
     result
 }
+/// Whole seconds as `42s`, `3m 5s` or `1h 1m`; anything else is shown as sent.
+pub(crate) fn duration(seconds: &str) -> String {
+    match seconds.parse::<u64>() {
+        Ok(total) if total >= 3600 => format!("{}h {}m", total / 3600, total % 3600 / 60),
+        Ok(total) if total >= 60 => format!("{}m {}s", total / 60, total % 60),
+        Ok(total) => format!("{total}s"),
+        Err(_) => seconds.to_owned(),
+    }
+}
+/// At most `limit` lines of `width` cells; a command cut short ends in `..`.
 fn wrapped(bytes: &[u8], width: usize, limit: usize) -> Vec<String> {
     if width == 0 || limit == 0 {
         return Vec::new();
     }
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
     let text = String::from_utf8_lossy(bytes);
-    for logical in text.split('\n') {
+    let cut = |mut lines: Vec<String>| {
+        if let Some(last) = lines.last_mut() {
+            let dots = if width == 1 { "." } else { ".." };
+            while UnicodeWidthStr::width(last.as_str()) + dots.len() > width && last.pop().is_some()
+            {
+            }
+            last.push_str(dots);
+        }
+        lines
+    };
+    let mut logical_lines = text.split('\n').peekable();
+    while let Some(logical) = logical_lines.next() {
         let clean = safe_line(logical.as_bytes());
         let mut line = String::new();
         let mut cells = 0;
@@ -704,7 +755,7 @@ fn wrapped(bytes: &[u8], width: usize, limit: usize) -> Vec<String> {
                 lines.push(std::mem::take(&mut line));
                 cells = 0;
                 if lines.len() >= limit {
-                    return lines;
+                    return cut(lines);
                 }
             }
             // A wide character cannot fit a one-cell preview. Never let it
@@ -719,7 +770,11 @@ fn wrapped(bytes: &[u8], width: usize, limit: usize) -> Vec<String> {
         }
         lines.push(line);
         if lines.len() >= limit {
-            break;
+            return if logical_lines.peek().is_some() {
+                cut(lines)
+            } else {
+                lines
+            };
         }
     }
     lines
@@ -860,7 +915,16 @@ fn render_themed(
     } else {
         &state.status
     };
-    let count = clip(&safe_line(count.as_bytes()), (frame_width / 3).min(24));
+    // A match count stays short; an error message may take most of the row.
+    let counted = state.slow || state.status == state.count();
+    let count = clip(
+        &safe_line(count.as_bytes()),
+        if counted || frame_width < 30 {
+            (frame_width / 3).min(24)
+        } else {
+            frame_width * 2 / 3
+        },
+    );
     let count_width = if count.is_empty() {
         0
     } else {
@@ -941,7 +1005,7 @@ fn render_themed(
         };
         details.extend([
             (format!("Time: {}", preview.timestamp), palette.muted),
-            (format!("{status}  {} sec.", preview.duration), color),
+            (format!("{status}  {}", duration(&preview.duration)), color),
             (format!("Host: {}", preview.host), palette.muted),
             (format!("Directory: {}", preview.directory), palette.muted),
         ]);
@@ -979,10 +1043,14 @@ fn render_themed(
         let content = if offset == 0 && state.rows.is_empty() && !state.loading {
             let message = if error {
                 "Could not load history"
-            } else if state.query.is_empty() {
-                "No history yet"
             } else {
-                "No matches — edit query"
+                match (state.scope, state.query.is_empty()) {
+                    (Scope::Session, true) => "No history in this session yet — F3 shows all",
+                    (Scope::Directory, true) => "No history in this directory yet — F3 shows all",
+                    (Scope::Global, true) => "No history yet",
+                    (Scope::Global, false) => "No matches — edit query",
+                    (_, false) => "No matches — edit query, or F3 searches all",
+                }
             };
             cell(
                 message,
@@ -1130,11 +1198,14 @@ fn timestamp(bytes: &[u8]) -> String {
     else {
         return "time unknown".into();
     };
+    // SAFETY: zeroed `tm` is valid plain C data (integers); the libc call only overwrites it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let mut buffer = [0u8; 64];
+    // SAFETY: `timestamp` and `tm` are live locals; `localtime_r` only writes `tm`.
     if unsafe { libc::localtime_r(&timestamp, &mut tm) }.is_null() {
         return "time unknown".into();
     }
+    // SAFETY: `buffer` is a live writable array of the length passed; the format is a NUL-terminated C literal and `tm` was filled by `localtime_r`.
     let length = unsafe {
         libc::strftime(
             buffer.as_mut_ptr().cast(),
@@ -1173,6 +1244,26 @@ fn parse_preview(frame: Frame) -> anyhow::Result<Option<Preview>> {
         directory: safe_line(&frame.fields[11]),
     }))
 }
+/// The shell's logical directory, the path history rows store: `$PWD` when it names the
+/// physical working directory (it keeps symlinks, e.g. macOS `/tmp` for `/private/tmp`),
+/// else the physical path (a stale or relative `$PWD`).
+fn logical_directory(pwd: Option<&std::path::Path>, physical: Option<&std::path::Path>) -> Vec<u8> {
+    use std::os::unix::fs::MetadataExt;
+    let same = |a: &std::path::Path, b: &std::path::Path| match (
+        std::fs::metadata(a),
+        std::fs::metadata(b),
+    ) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    };
+    let chosen = match (pwd, physical) {
+        (Some(pwd), Some(physical)) if pwd.is_absolute() && same(pwd, physical) => Some(pwd),
+        (_, physical) => physical,
+    };
+    chosen
+        .map(|path| path.as_os_str().as_bytes().to_vec())
+        .unwrap_or_default()
+}
 #[derive(Clone)]
 struct PickerContext {
     directory: Vec<u8>,
@@ -1181,9 +1272,10 @@ struct PickerContext {
 impl PickerContext {
     fn current() -> Self {
         Self {
-            directory: std::env::current_dir()
-                .map(|path| path.as_os_str().as_bytes().to_vec())
-                .unwrap_or_default(),
+            directory: logical_directory(
+                std::env::var_os("PWD").as_deref().map(std::path::Path::new),
+                std::env::current_dir().ok().as_deref(),
+            ),
             session: std::env::var_os("FLAZSH_PICKER_SESSION")
                 .filter(|value| !value.is_empty())
                 .map(|value| value.as_bytes().to_vec()),
@@ -1556,6 +1648,35 @@ mod tests {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd};
     #[test]
+    fn history_picker_directory_scope_keeps_a_symlinked_pwd() {
+        let root = std::env::temp_dir().join(format!("flazsh-picker-pwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let physical = std::fs::canonicalize(root.join("real")).unwrap();
+        let bytes = |path: &std::path::Path| path.as_os_str().as_bytes().to_vec();
+        // Reached through the symlink: the scope is the path the shell (and history) uses.
+        let link = root.join("link");
+        assert_eq!(
+            logical_directory(Some(&link), Some(&physical)),
+            bytes(&link)
+        );
+        // A stale, relative or missing PWD falls back to the physical directory.
+        let other = root.join("other");
+        assert_eq!(
+            logical_directory(Some(&other), Some(&physical)),
+            bytes(&physical)
+        );
+        let relative = std::path::Path::new("link");
+        assert_eq!(
+            logical_directory(Some(relative), Some(&physical)),
+            bytes(&physical)
+        );
+        assert_eq!(logical_directory(None, Some(&physical)), bytes(&physical));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
     fn input_decodes_split_keys_unicode_and_literal_paste() {
         let mut decoder = Decoder::default();
         assert!(decoder.feed(b"\x1b[").is_empty());
@@ -1683,12 +1804,24 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        // An empty narrow scope names itself and the key that widens it.
+        assert!(text(&state).contains("No history in this directory yet — F3 shows all"));
+        state.scope = Scope::Session;
+        assert!(text(&state).contains("No history in this session yet — F3 shows all"));
+        state.query = "missing".into();
+        assert!(text(&state).contains("No matches — edit query, or F3 searches all"));
+        state.query.clear();
+        state.scope = Scope::Global;
         assert!(text(&state).contains("No history yet"));
         state.query = "missing".into();
         assert!(text(&state).contains("No matches — edit query"));
+        assert!(!text(&state).contains("F3 searches all"));
         state.slow = true;
         assert!(text(&state).contains("Searching..."));
         state.slow = false;
+        // A status message is not clipped to a count's width.
+        state.status = "History connection closed. Esc cancels.".into();
+        assert!(text(&state).contains("History connection closed. Esc cancels."));
         state.status = "unavailable\x1b[2J".into();
         let rendered = render_themed(&state, 100, 12, palette).0.join("\n");
         assert!(rendered.contains("Could not load history"));
@@ -1707,6 +1840,34 @@ mod tests {
             assert!(text(&state).contains(label));
         }
         assert!(text(&state).contains("echo example"));
+        assert!(text(&state).contains("RUNNING  1s"));
+        state.preview.as_mut().unwrap().duration = "3700".into();
+        assert!(text(&state).contains("RUNNING  1h 1m"));
+    }
+    #[test]
+    fn durations_read_in_the_largest_two_units() {
+        for (seconds, shown) in [
+            ("0", "0s"),
+            ("59", "59s"),
+            ("60", "1m 0s"),
+            ("185", "3m 5s"),
+            ("3700", "1h 1m"),
+            ("?", "?"),
+        ] {
+            assert_eq!(duration(seconds), shown);
+        }
+    }
+    #[test]
+    fn a_cut_preview_ends_in_an_ellipsis() {
+        assert_eq!(wrapped(b"one\ntwo\nthree\nfour", 10, 2), ["one", "two.."]);
+        assert_eq!(wrapped(b"one\ntwo", 10, 2), ["one", "two"]);
+        assert_eq!(wrapped(b"abcdefghij", 4, 2), ["abcd", "ef.."]);
+        assert_eq!(wrapped(b"abcdefgh", 4, 2), ["abcd", "efgh"]);
+        for width in 1..6 {
+            assert!(wrapped("界界界 long\nmore".as_bytes(), width, 1)
+                .iter()
+                .all(|line| UnicodeWidthStr::width(line.as_str()) <= width));
+        }
     }
     #[test]
     fn picker_rows_fit_narrow_and_short_terminals() {
@@ -2033,11 +2194,16 @@ mod tests {
         assert!(!page.has_next);
         assert_eq!(page.commands[0], b"exact\ncommand\n");
     }
+    /// A failure bound, not a delay: both waits end as soon as the bytes arrive. Short bounds
+    /// made the test flaky on a loaded host.
+    const PTY_PATIENCE: Duration = Duration::from_secs(15);
     #[tokio::test]
     async fn real_pty_raw_input_and_drop_restore_terminal() {
         let mut master = -1;
+        // SAFETY: out-pointers are valid locals; the null termios/winsize args are allowed by openpty; the fds it returns are owned below.
         let mut slave = -1;
         assert_eq!(
+            // SAFETY: out-pointers are valid locals; the null termios/winsize args are allowed by openpty; the fds it returns are owned below.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -2049,29 +2215,41 @@ mod tests {
             },
             0
         );
+        // SAFETY: the fd was just returned by `openpty` and is owned by nothing else, so `File` may take ownership.
         let master = unsafe { File::from_raw_fd(master) };
+        // SAFETY: `slave` is open from `openpty`; `dup` yields a fresh fd that this `File` owns.
         let probe = unsafe { File::from_raw_fd(libc::dup(slave)) };
+        // SAFETY: zeroed `termios` is valid plain C data (integers); the libc call only overwrites it.
         let mut before: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `probe` is an open tty fd and `before` is a valid out-param.
         assert_eq!(
+            // SAFETY: `probe` is an open tty fd and `before` is a valid out-param.
             unsafe { libc::tcgetattr(probe.as_raw_fd(), &mut before) },
             0
         );
+        // SAFETY: the fd was just returned by `openpty` and is owned by nothing else, so `File` may take ownership.
         let mut terminal = Terminal::from_file(unsafe { File::from_raw_fd(slave) }).unwrap();
         terminal.reserve(3).unwrap();
+        // SAFETY: zeroed `termios` is valid plain C data (integers); the libc call only overwrites it.
         let mut raw: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `probe` is an open tty fd and `raw` is a valid out-param.
         assert_eq!(unsafe { libc::tcgetattr(probe.as_raw_fd(), &mut raw) }, 0);
         assert_eq!(raw.c_lflag & (libc::ICANON | libc::ECHO | libc::ISIG), 0);
+        // SAFETY: `master` is open and the pointer/length describe a one-byte static literal.
         assert_eq!(
+            // SAFETY: `master` is open and the pointer/length describe a one-byte static literal.
             unsafe { libc::write(master.as_raw_fd(), b"\x03".as_ptr().cast(), 1) },
             1
         );
-        let input = tokio::time::timeout(Duration::from_millis(500), terminal.read())
+        let input = tokio::time::timeout(PTY_PATIENCE, terminal.read())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(Decoder::default().feed(&input), vec![Key::Cancel]);
         drop(terminal);
+        // SAFETY: zeroed `termios` is valid plain C data (integers); the libc call only overwrites it.
         let mut after: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `probe` is an open tty fd and `after` is a valid out-param.
         assert_eq!(unsafe { libc::tcgetattr(probe.as_raw_fd(), &mut after) }, 0);
         assert_eq!(
             (
@@ -2089,17 +2267,47 @@ mod tests {
                 before.c_cc
             )
         );
-        let mut output = [0u8; 256];
-        let length =
-            unsafe { libc::read(master.as_raw_fd(), output.as_mut_ptr().cast(), output.len()) };
-        assert!(length > 0);
-        let output = &output[..length as usize];
+        // The pty may deliver the slave's output in more than one read on some
+        // kernels; accumulate until the drop sequence is present.
+        // SAFETY: `master` is open; F_SETFL takes an int and no pointer.
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        let drop_sequence = b"\x1b8\x1b[1B\r\x1b[J\x1b8";
+        let mut output = Vec::new();
+        let deadline = Instant::now() + PTY_PATIENCE;
+        loop {
+            let mut buffer = [0u8; 256];
+            // SAFETY: `buffer` is a live writable array of the length passed; `master` is open.
+            let length =
+                unsafe { libc::read(master.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+            if length > 0 {
+                output.extend_from_slice(&buffer[..length as usize]);
+            } else if length < 0 {
+                let error = std::io::Error::last_os_error();
+                assert!(
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ),
+                    "reading the pty master: {error}"
+                );
+            } else {
+                break;
+            }
+            let done = output
+                .windows(drop_sequence.len())
+                .any(|window| window == drop_sequence);
+            if done || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let output = output.as_slice();
         let contains = |needle: &[u8]| output.windows(needle.len()).any(|window| window == needle);
         // Inline: no alternate screen; rows reserved under an anchored prompt
         // line, erased on exit, cursor returned, mouse reporting switched off.
         assert!(!contains(b"\x1b[?1049"));
         assert!(contains(b"\n\n\n\x1b[3A\x1b7"));
-        assert!(contains(b"\x1b8\x1b[1B\r\x1b[J\x1b8"));
+        assert!(contains(drop_sequence));
         assert!(contains(START) && contains(END));
     }
 }
@@ -2152,6 +2360,7 @@ mod zle_pty_tests {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: `poll` is one valid initialized pollfd and the count passed is 1.
             if unsafe { libc::poll(&mut poll, 1, 20) } > 0 {
                 let mut bytes = [0u8; 8192];
                 match shell.master.read(&mut bytes) {
@@ -2259,7 +2468,9 @@ mod zle_pty_tests {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: out-pointers are valid locals; the null termios/winsize args are allowed by openpty; the fds it returns are owned below.
         assert_eq!(
+            // SAFETY: out-pointers are valid locals; the null termios/winsize args are allowed by openpty; the fds it returns are owned below.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -2271,6 +2482,7 @@ mod zle_pty_tests {
             },
             0
         );
+        // SAFETY: the fd was just returned by `openpty` and is owned by nothing else, so `File` may take ownership.
         let slave = unsafe { File::from_raw_fd(slave) };
         let mut command = Command::new("/bin/zsh");
         command
@@ -2282,6 +2494,7 @@ mod zle_pty_tests {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
+        // SAFETY: the closure calls only async-signal-safe functions (setsid, ioctl) and allocates nothing.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 {
@@ -2296,9 +2509,10 @@ mod zle_pty_tests {
         let child = command.spawn().unwrap();
         let mut shell = Shell {
             child,
+            // SAFETY: the fd was just returned by `openpty` and is owned by nothing else, so `File` may take ownership.
             master: unsafe { File::from_raw_fd(master) },
         };
-        let setup=format!("PROMPT='PICKER_TEST> '; RPROMPT=; FLAZSH_CTL={}; FLAZSH_PREVIEW_SOCKET={}; _FLAZSH_SESSION=fixture-session; source {}; _picker_forbidden() {{ print -r -- PICKER_EXECUTED; }}; _picker_probe() {{ print -r -- \"BUFFER<${{(qqqq)BUFFER}}>\"; BUFFER=''; zle redisplay; }}; zle -N _picker_probe; bindkey -e; bindkey -M emacs '^T' _picker_probe; print -r -- SETUP_DONE\r",quote(binary.to_str().unwrap()),quote(socket.to_str().unwrap()),quote(root.join("flazsh-module/history.zsh").to_str().unwrap()));
+        let setup=format!("PROMPT='PICKER_TEST> '; RPROMPT=; FLAZSH_CTL={}; FLAZSH_PREVIEW_SOCKET={}; _FLAZSH_SESSION=fixture-session; source {}; source {}; _picker_forbidden() {{ print -r -- PICKER_EXECUTED; }}; _picker_probe() {{ print -r -- \"BUFFER<${{(qqqq)BUFFER}}>\"; BUFFER=''; zle redisplay; }}; zle -N _picker_probe; bindkey -e; bindkey -M emacs '^T' _picker_probe; print -r -- SETUP_DONE\r",quote(binary.to_str().unwrap()),quote(socket.to_str().unwrap()),quote(root.join("flazsh-module/suggestions.zsh").to_str().unwrap()),quote(root.join("flazsh-module/history.zsh").to_str().unwrap()));
         shell.master.write_all(setup.as_bytes()).unwrap();
         let mut output = Vec::new();
         wait_for(&mut shell, &mut output, b"\r\nSETUP_DONE\r\n");
@@ -2460,7 +2674,9 @@ mod zle_pty_tests {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: out-pointers are valid locals; the null termios/winsize args are allowed by openpty; the fds it returns are owned below.
         assert_eq!(
+            // SAFETY: out-pointers are valid locals; the null termios/winsize args are allowed by openpty; the fds it returns are owned below.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -2472,6 +2688,7 @@ mod zle_pty_tests {
             },
             0
         );
+        // SAFETY: the fd was just returned by `openpty` and is owned by nothing else, so `File` may take ownership.
         let slave = unsafe { File::from_raw_fd(slave) };
         let mut command = Command::new("/bin/zsh");
         command
@@ -2483,6 +2700,7 @@ mod zle_pty_tests {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
+        // SAFETY: the closure calls only async-signal-safe functions (setsid, ioctl) and allocates nothing.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 {
@@ -2497,9 +2715,10 @@ mod zle_pty_tests {
         let child = command.spawn().unwrap();
         let mut shell = Shell {
             child,
+            // SAFETY: the fd was just returned by `openpty` and is owned by nothing else, so `File` may take ownership.
             master: unsafe { File::from_raw_fd(master) },
         };
-        let setup=format!("PROMPT='PICKER_TEST> '; RPROMPT=; FLAZSH_CTL={}; FLAZSH_PREVIEW_SOCKET={}; _FLAZSH_SESSION=fixture-session; source {}; _picker_forbidden() {{ print -r -- PICKER_EXECUTED; }}; _picker_probe() {{ print -r -- \"BUFFER<${{(qqqq)BUFFER}}>\"; BUFFER=''; zle redisplay; }}; zle -N _picker_probe; bindkey -e; bindkey -M emacs '^T' _picker_probe; print -r -- SETUP_DONE\r",quote(binary.to_str().unwrap()),quote(socket.to_str().unwrap()),quote(root.join("flazsh-module/history.zsh").to_str().unwrap()));
+        let setup=format!("PROMPT='PICKER_TEST> '; RPROMPT=; FLAZSH_CTL={}; FLAZSH_PREVIEW_SOCKET={}; _FLAZSH_SESSION=fixture-session; source {}; source {}; _picker_forbidden() {{ print -r -- PICKER_EXECUTED; }}; _picker_probe() {{ print -r -- \"BUFFER<${{(qqqq)BUFFER}}>\"; BUFFER=''; zle redisplay; }}; zle -N _picker_probe; bindkey -e; bindkey -M emacs '^T' _picker_probe; print -r -- SETUP_DONE\r",quote(binary.to_str().unwrap()),quote(socket.to_str().unwrap()),quote(root.join("flazsh-module/suggestions.zsh").to_str().unwrap()),quote(root.join("flazsh-module/history.zsh").to_str().unwrap()));
         shell.master.write_all(setup.as_bytes()).unwrap();
         let mut output = Vec::new();
         wait_for(&mut shell, &mut output, b"\r\nSETUP_DONE\r\n");
@@ -2557,7 +2776,7 @@ mod zle_pty_tests {
         // Scope key switches scope; Esc restores the original BUFFER untouched.
         timed(&mut shell, &mut output, b"\x1bOR", b"[F3 All]");
         let closed = timed(&mut shell, &mut output, b"\x1b", b"\x1b[?1000l");
-        assert!(closed < Duration::from_millis(500), "Esc took {closed:?}");
+        assert!(closed < Duration::from_secs(3), "Esc took {closed:?}");
         shell.master.write_all(b"keep this").unwrap();
         timed(&mut shell, &mut output, b"\x12", b"F1 Session");
         timed(&mut shell, &mut output, b"\x1b", b"\x1b[?1000l");

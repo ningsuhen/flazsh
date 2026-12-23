@@ -1,6 +1,7 @@
 //! Typed direnv exports. Admission performs no I/O, hashing, subprocess or shell
 //! evaluation. A coordinator coalesces requests; one owned worker supervises the
 //! only export process group. No daemon or idle polling is introduced.
+#![deny(missing_docs)]
 mod process;
 mod watch;
 use sha2::{Digest, Sha256};
@@ -26,10 +27,13 @@ const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 // coexist; the unchanged byte budget still evicts larger keys first. Lazy
 // VecDeque growth avoids reserving this ceiling for idle services.
 const MAX_ENTRIES: usize = 512;
+/// Maximum bytes of direnv stdout read before the export fails with `StdoutLimit`.
 pub const MAX_STDOUT: usize = 256 * 1024;
+/// Maximum bytes of direnv stderr read before the export fails with `StderrLimit`.
 pub const MAX_STDERR: usize = 32 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
+/// A validated, immutable set of environment variables (bounded in count and total bytes).
 pub struct Environment {
     values: Arc<BTreeMap<OsString, OsString>>,
     bytes: usize,
@@ -43,6 +47,7 @@ impl fmt::Debug for Environment {
     }
 }
 impl Environment {
+    /// Builds an environment, rejecting empty/`=`/NUL names, NUL values, duplicates and oversize sets.
     pub fn new(values: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self, Error> {
         let mut environment = BTreeMap::new();
         let mut bytes = 0usize;
@@ -66,9 +71,11 @@ impl Environment {
             bytes,
         })
     }
+    /// The value of `name`, if set.
     pub fn get(&self, name: impl AsRef<OsStr>) -> Option<&OsStr> {
         self.values.get(name.as_ref()).map(OsString::as_os_str)
     }
+    /// Iterates variables in name order.
     pub fn iter(&self) -> impl Iterator<Item = (&OsString, &OsString)> {
         self.values.iter()
     }
@@ -87,9 +94,20 @@ fn valid_name(name: &OsStr) -> bool {
     !name.is_empty() && !name.as_bytes().iter().any(|byte| matches!(byte, 0 | b'='))
 }
 #[derive(Clone, PartialEq, Eq)]
+/// One typed edit to apply to the shell environment.
 pub enum Change {
-    Set { name: OsString, value: OsString },
-    Unset { name: OsString },
+    /// Export `name` with `value`.
+    Set {
+        /// Variable name.
+        name: OsString,
+        /// New value.
+        value: OsString,
+    },
+    /// Remove `name` from the environment.
+    Unset {
+        /// Variable to remove.
+        name: OsString,
+    },
 }
 impl fmt::Debug for Change {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -104,7 +122,9 @@ impl fmt::Debug for Change {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// The ordered edits direnv's export applies on top of the inherited environment.
 pub struct Diff {
+    /// Edits in application order.
     pub changes: Vec<Change>,
 }
 impl Diff {
@@ -119,7 +139,9 @@ impl Diff {
     }
 }
 #[derive(Debug, Clone)]
+/// A request to resolve the direnv environment for a directory.
 pub struct Request {
+    /// Absolute working directory to export for.
     pub cwd: PathBuf,
     /// Complete inherited environment, including all DIRENV_* state.
     pub environment: Environment,
@@ -129,11 +151,15 @@ pub struct Request {
     pub invalidation_generation: u64,
 }
 #[derive(Debug, Clone)]
+/// Settings for the export worker.
 pub struct Config {
+    /// Absolute path of the direnv binary.
     pub executable: PathBuf,
+    /// Wall-clock limit for one export; must be in (0, 60 s].
     pub timeout: Duration,
 }
 impl Config {
+    /// Config for `executable` with the default 10 s timeout.
     pub fn new(executable: PathBuf) -> Self {
         Self {
             executable,
@@ -142,33 +168,59 @@ impl Config {
     }
 }
 #[derive(Debug, Clone, thiserror::Error)]
+/// Why a request or service start was refused.
 pub enum Error {
     #[error("environment queue full")]
+    /// The coordinator queue is full.
     Busy,
     #[error("environment service stopped")]
+    /// The service has stopped.
     Closed,
     #[error("invalid environment request: {0}")]
+    /// The request or config failed validation; the text says why.
     Invalid(&'static str),
     #[error("environment worker could not start")]
+    /// A worker thread could not be spawned.
     Worker,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Why an export did not produce a usable diff.
 pub enum FailureKind {
-    Io { errno: Option<i32> },
-    Exit { code: Option<i32> },
+    /// Spawning or reading the process failed; `errno` is the OS error if known.
+    Io {
+        /// OS error number, if any.
+        errno: Option<i32>,
+    },
+    /// direnv exited unsuccessfully; `code` is its exit status, `None` if killed by a signal.
+    Exit {
+        /// Exit status; `None` if killed by a signal.
+        code: Option<i32>,
+    },
+    /// The export exceeded the configured timeout.
     Timeout,
+    /// stdout exceeded [`MAX_STDOUT`].
     StdoutLimit,
+    /// stderr exceeded [`MAX_STDERR`].
     StderrLimit,
+    /// stdout was not valid JSON.
     InvalidJson,
+    /// The JSON did not describe a valid set of changes.
     InvalidDiff,
+    /// Watched input files changed while the export ran, so the result may be stale.
     InputsChanged,
+    /// Too many (or too large) watched inputs to track.
     WatchLimit,
+    /// The service shut down mid-export.
     Stopped,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// A failed export: its kind and how much output was captured.
 pub struct Failure {
+    /// What went wrong.
     pub kind: FailureKind,
+    /// Bytes of stdout captured before failing.
     pub stdout_bytes: usize,
+    /// Bytes of stderr captured before failing.
     pub stderr_bytes: usize,
 }
 impl Failure {
@@ -186,30 +238,46 @@ impl Failure {
     }
 }
 #[derive(Debug, Clone)]
+/// A successful export, keyed by directory and environment.
 pub struct Snapshot {
+    /// The canonicalized working directory the export ran in.
     pub canonical_cwd: PathBuf,
+    /// SHA-256 of the input environment.
     pub environment_hash: [u8; 32],
+    /// The request's invalidation generation when exported.
     pub invalidation_generation: u64,
+    /// Edits to apply to the environment.
     pub diff: Diff,
+    /// Files the export depended on, with fingerprints for freshness checks.
     pub inputs: Arc<InputMetadata>,
 }
 #[derive(Debug, Clone)]
+/// Result of resolving a request.
 pub enum Outcome {
+    /// A usable export, possibly served from cache.
     Fresh {
+        /// The export result.
         snapshot: Arc<Snapshot>,
+        /// True if served from cache without running direnv.
         cache_hit: bool,
     },
     /// A failed/blocked export never exposes an applicable diff. Previous is
     /// diagnostic only and is retained solely for identical cwd/environment.
     Stale {
+        /// Earlier export for the same cwd and environment, if any.
         previous: Option<Arc<Snapshot>>,
+        /// Why the new export failed.
         failure: Failure,
+        /// Inputs observed during the failed export.
         inputs: Arc<InputMetadata>,
     },
 }
 #[derive(Debug, Clone)]
+/// A request paired with its outcome.
 pub struct Resolution {
+    /// The request this answers.
     pub request: Request,
+    /// The result for `request`.
     pub outcome: Outcome,
 }
 impl Resolution {
@@ -229,6 +297,7 @@ impl Resolution {
         }
     }
 }
+/// Receiver for the eventual [`Resolution`] of a queued request.
 pub type Reply = oneshot::Receiver<Result<Resolution, Error>>;
 struct Pending {
     request: Request,
@@ -252,10 +321,12 @@ impl Drop for Inner {
     }
 }
 #[derive(Clone)]
+/// Handle to the environment service (coordinator plus export worker); cheap to clone.
 pub struct Service {
     inner: Arc<Inner>,
 }
 impl Service {
+    /// Validates `config` and starts the coordinator and export worker threads.
     pub fn start(config: Config) -> Result<Self, Error> {
         if !config.executable.is_absolute()
             || config.timeout.is_zero()
@@ -313,6 +384,7 @@ impl Service {
     pub fn cache_entries(&self) -> usize {
         self.inner.entries.load(Ordering::Relaxed)
     }
+    /// Queues `request` without blocking; fails if invalid, stopped, or the queue is full.
     pub fn try_request(&self, request: Request) -> Result<Reply, Error> {
         if !request.cwd.is_absolute() || request.cwd.as_os_str().len() > 4096 {
             return Err(Error::Invalid("absolute cwd required"));
@@ -546,7 +618,8 @@ fn coordinate(
     }
 }
 
-/// Test support: `body` written once, mode 0700, at `<directory>/fixture-<hash>.sh`.
+/// Test support: the `#!/bin/sh` script `body` written once, mode 0700, at
+/// `<directory>/fixture-<hash>.sh`.
 /// macOS inspects a newly written executable on its first launch; with syspolicyd
 /// busy that took 1–3 s, past the provider deadlines tests depend on. A content
 /// addressed file that outlives the run pays it once instead of in every test.
@@ -557,7 +630,12 @@ pub fn fixture_executable(
 ) -> std::io::Result<std::path::PathBuf> {
     use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicU64};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let hash: String = Sha256::digest(body.as_bytes())[..8]
+    // The launch below must not run the body: a fixture may block on a test's gate or
+    // count its own runs. This line, right after the shebang, exits on that launch.
+    const LAUNCH: &str = "--fixture-launch";
+    let (shebang, rest) = body.split_once('\n').unwrap_or((body, ""));
+    let script = format!("{shebang}\n[ \"$1\" = {LAUNCH} ] && exit 0\n{rest}");
+    let hash: String = Sha256::digest(script.as_bytes())[..8]
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
@@ -569,9 +647,28 @@ pub fn fixture_executable(
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::write(&partial, body)?;
+        std::fs::write(&partial, script)?;
         std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o700))?;
-        std::fs::rename(&partial, &path)?;
+        // link, not rename: a rename would replace the inode a concurrent test is already
+        // running, which the export watch reads as an input that changed (InputsChanged).
+        match std::fs::hard_link(&partial, &path) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&partial);
+                return Err(error);
+            }
+            _ => {}
+        }
+        std::fs::remove_file(&partial)?;
+    }
+    // A thread forking elsewhere can still hold the write fd until its exec, so the first exec of a fresh
+    // script may fail with ETXTBSY; wait that out here rather than letting the caller's provider fail.
+    for _ in 0..200 {
+        match std::process::Command::new(&path).arg(LAUNCH).output() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => break,
+        }
     }
     Ok(path)
 }
@@ -579,6 +676,22 @@ pub fn fixture_executable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn making_a_fixture_never_runs_its_body() {
+        let directory =
+            std::env::temp_dir().join(format!("flazsh-fixture-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let ran = directory.join("ran");
+        let body = format!("#!/bin/sh\necho x >> '{}'\n", ran.display());
+        let script = fixture_executable(&directory, &body).unwrap();
+        assert!(!ran.exists(), "the launch ran the body");
+        assert!(std::process::Command::new(script)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), "x\n");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     #[test]
     fn full_admission_never_waits_or_touches_filesystem() {
         let (sender, _receiver) = mpsc::sync_channel(1);

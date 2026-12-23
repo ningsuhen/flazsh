@@ -1,4 +1,6 @@
 //! Requires `make -C flazsh-module ...`; uses an isolated controlling PTY.
+mod support;
+
 use flazsh_history::History;
 use std::{
     fs::{self, File},
@@ -40,7 +42,9 @@ impl Shell {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
         assert_eq!(
+            // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -53,11 +57,14 @@ impl Shell {
             0
         );
         for fd in [master, slave] {
+            // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
             assert_eq!(
+                // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
                 unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
                 0
             );
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         let slave = unsafe { File::from_raw_fd(slave) };
         let mut command = Command::new("/bin/zsh");
         command
@@ -68,6 +75,7 @@ impl Shell {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
+        // SAFETY: the pre_exec closure calls only async-signal-safe functions (setsid, ioctl) and allocates nothing.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
@@ -76,8 +84,10 @@ impl Shell {
                 Ok(())
             });
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         Self {
             child: command.spawn().unwrap(),
+            // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
             master: Some(unsafe { File::from_raw_fd(master) }),
             output: Vec::new(),
         }
@@ -92,6 +102,7 @@ impl Shell {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: the pointer is to one live, initialised pollfd and nfds is 1.
         if unsafe { libc::poll(&mut poll, 1, 10) } > 0 {
             let mut buffer = [0u8; 8192];
             if let Ok(count) = self.master.as_mut().unwrap().read(&mut buffer) {
@@ -116,7 +127,11 @@ impl Shell {
 fn quote(path: &Path) -> String {
     format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
 }
-
+/// The adapter disables itself without an executable CLI, which would leave a visit test passing or
+/// failing for a reason that has nothing to do with what it measures.
+fn require_cli(root: &Path) {
+    assert!(root.join("target/debug/flazsh-ctl").is_file());
+}
 fn wait_visits(database: &Path, directory: &Path, expected: u64) {
     let history = History::open(database).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -142,11 +157,11 @@ fn native_visits_jump_exact_paths_nohit_and_offline_fallback() {
         .parent()
         .unwrap()
         .to_owned();
-    let directory = root
-        .join(".tmp")
-        .join(format!("directories-{}", std::process::id()));
+    require_cli(&root);
+    let directory = support::scratch_root().join(format!("directories-{}", std::process::id()));
     fs::create_dir_all(&directory).unwrap();
     let database = directory.join("history.db");
+    // SAFETY: getuid has no preconditions and cannot fail.
     let socket = directory.join(format!("flazsh-{}.sock", unsafe { libc::getuid() }));
     let preferred = directory.join("-星 project\nquoted ' destination");
     let secondary = directory.join("星 project second");
@@ -163,11 +178,7 @@ fn native_visits_jump_exact_paths_nohit_and_offline_fallback() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    support::wait_for_listener(&socket, Duration::from_secs(10));
     let init = directory.join("directories-init.zsh");
     fs::write(&init, format!(
         "SAVEHIST=0; HISTFILE={}; bindkey -e\nz() {{ print -r -- LEGACY_Z; }}\nFLAZSH_CTL={}\nFLAZSH_DIRECTORIES_ENABLED=1\nsource {} || exit 80\nPROMPT='DIRECTORIES> '; RPROMPT=\nprint -r -- DIRECTORY_READY\n",
@@ -263,12 +274,13 @@ fn readonly_daemon_never_receives_native_visit_writes() {
         .parent()
         .unwrap()
         .to_owned();
-    let directory = root
-        .join(".tmp")
-        .join(format!("directories-readonly-{}", std::process::id()));
+    require_cli(&root);
+    let directory =
+        support::scratch_root().join(format!("directories-readonly-{}", std::process::id()));
     fs::create_dir_all(&directory).unwrap();
     let database = directory.join("history.db");
     drop(History::open(&database).unwrap());
+    // SAFETY: getuid has no preconditions and cannot fail.
     let socket = directory.join(format!("flazsh-{}.sock", unsafe { libc::getuid() }));
     let daemon = Process(
         Command::new(env!("CARGO_BIN_EXE_flazsh"))
@@ -281,11 +293,7 @@ fn readonly_daemon_never_receives_native_visit_writes() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    support::wait_for_listener(&socket, Duration::from_secs(10));
     let mut shell = Shell::start(&directory, &socket);
     let init = directory.join("readonly-init.zsh");
     fs::write(&init, format!("SAVEHIST=0; HISTFILE={}; FLAZSH_CTL={}; FLAZSH_DIRECTORIES_ENABLED=1; source {}; PROMPT='READONLY> '; RPROMPT=; print -r -- READONLY_READY\n",

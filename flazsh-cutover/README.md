@@ -12,9 +12,17 @@ FLAZSH_CUTOVER_CONFIRM=yes sh .tmp/cutover/apply.sh
 sh .tmp/cutover/rollback.sh           # restore the backed-up files, byte for byte
 ```
 
+`prepare` ends by printing these scripts in order. `build-store.sh` and
+`preflight.sh` name the script to run when something they need is missing.
+
 Stages: prepare, backup, apply, rollback. `apply.sh` is a dry run without
 `FLAZSH_CUTOVER_CONFIRM=yes`; with it, it runs preflight and backup first, then
 swaps files in atomically (a failure leaves every old file intact).
+
+**Re-running on a machine already cut over.** If the installed `.zshrc` has been
+edited by hand, `prepare` lists the added lines and `apply.sh` first saves the
+edited file to `~/.local/state/flazsh-cutover/edited-<time>/.zshrc`. Re-add what
+you still need afterwards.
 
 **Where.** Startup files are read from `$ZDOTDIR`, else `$HOME`: `.zshrc`,
 `.zshenv`, `.zprofile`. Only `.zshrc` is replaced; the old one stays beside it as

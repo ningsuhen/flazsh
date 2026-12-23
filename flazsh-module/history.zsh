@@ -19,6 +19,6 @@ _flazsh_history_picker() {
   zle -R
 }
 zle -N _flazsh_history_picker
-bindkey -M emacs '^R' _flazsh_history_picker
-bindkey -M viins '^R' _flazsh_history_picker
-bindkey -M vicmd '^R' _flazsh_history_picker
+_flazsh_bind emacs '^R' _flazsh_history_picker
+_flazsh_bind viins '^R' _flazsh_history_picker
+_flazsh_bind vicmd '^R' _flazsh_history_picker

@@ -18,14 +18,23 @@ const MAX_PATHS: usize = 1024;
 const MAX_FILE: usize = 1024 * 1024;
 const MAX_HASH_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Identity and timestamps of a file, used to detect changes.
 pub struct FileStamp {
+    /// Device ID.
     pub device: u64,
+    /// Inode number.
     pub inode: u64,
+    /// Size in bytes.
     pub length: u64,
+    /// Unix mode bits.
     pub mode: u32,
+    /// Modification time, whole seconds since the Unix epoch.
     pub modified_seconds: i64,
+    /// Modification time, nanosecond part.
     pub modified_nanos: i64,
+    /// Status-change time, whole seconds since the Unix epoch.
     pub changed_seconds: i64,
+    /// Status-change time, nanosecond part.
     pub changed_nanos: i64,
 }
 impl FileStamp {
@@ -43,31 +52,49 @@ impl FileStamp {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// What was observed about a watched path; two equal fingerprints mean unchanged.
 pub struct Fingerprint {
+    /// Stamp of the path itself (a symlink if it is one); `None` if absent.
     pub link: Option<FileStamp>,
+    /// Stamp of the resolved target; `None` if absent.
     pub target: Option<FileStamp>,
+    /// SHA-256 of the contents, when hashed.
     pub content_hash: Option<[u8; 32]>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where a watched path came from.
 pub enum WatchSource {
+    /// Found by walking up from the working directory.
     Discovery,
+    /// A direnv config file.
     Config,
+    /// direnv's allow/deny state.
     AllowState,
+    /// Reported by direnv's own watch list.
     DirenvWatch,
+    /// The direnv binary.
     Executable,
 }
 #[derive(Debug, Clone)]
+/// One path an export depends on.
 pub struct WatchInput {
+    /// Absolute path being watched.
     pub path: PathBuf,
+    /// Why the path is watched.
     pub source: WatchSource,
     /// Nearest existing directory, for shared watchers when path is absent.
     pub watch_parent: PathBuf,
+    /// Observation taken during the export.
     pub fingerprint: Fingerprint,
 }
 #[derive(Debug, Clone, Default)]
+/// The full set of inputs an export depended on.
 pub struct InputMetadata {
+    /// The watched inputs.
     pub paths: Vec<WatchInput>,
+    /// True if every input was captured, so unchanged checks are trustworthy.
     pub complete: bool,
+    /// True if no input changed while being captured.
     pub consistent: bool,
 }
 impl InputMetadata {

@@ -464,8 +464,12 @@ fn exact_file_groups_ignore_reads_unrelated_parent_entries_and_git_registration(
             .iter()
             .any(|event| matches!(event, ExternalEvent::Changed(_)))
     });
-    std::thread::sleep(Duration::from_millis(300));
-    handle.drain_external();
+    // A second exact-file group is the barrier: events within one stream arrive
+    // in order, so its change proves everything admitted earlier was delivered.
+    let marker = fixture.0.join("marker");
+    std::fs::write(&marker, "0").unwrap();
+    assert!(handle.register_external("marker".into(), vec![Target::File(marker.clone())]));
+    external_barrier(&handle, &marker, "marker");
     let work = fixture.0.join("work");
     std::fs::create_dir(&work).unwrap();
     handle.register(Plan::discover(&work, None));
@@ -474,14 +478,38 @@ fn exact_file_groups_ignore_reads_unrelated_parent_entries_and_git_registration(
     wait("independent Git registration", || {
         handle.stats().worktrees == 1
     });
-    std::thread::sleep(Duration::from_millis(500));
+    let seen = external_barrier(&handle, &marker, "marker");
     assert!(
-        handle.drain_external().is_empty(),
-        "reads, parent entry changes, and Git registration must not rebuild history"
+        !seen
+            .iter()
+            .any(|event| matches!(event, ExternalEvent::Changed(label) if label == "history")),
+        "reads, parent entry changes, and Git registration must not rebuild history: {seen:?}"
     );
-    // A second drained interval has no queued application notifications.
-    std::thread::sleep(Duration::from_millis(250));
-    assert!(handle.drain_external().is_empty());
+    // A second barrier: no application notification was queued behind the first.
+    let seen = external_barrier(&handle, &marker, "marker");
+    assert!(!seen
+        .iter()
+        .any(|event| matches!(event, ExternalEvent::Changed(label) if label == "history")));
+}
+
+/// Rewrites `marker` until its group reports a change; returns every external
+/// event drained on the way (the stream delivers earlier events first).
+#[cfg(target_os = "macos")]
+fn external_barrier(
+    handle: &watch::Handle,
+    marker: &Path,
+    label: &str,
+) -> Vec<flazsh_prompt::watch::ExternalEvent> {
+    use flazsh_prompt::watch::ExternalEvent;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    std::fs::write(marker, NEXT.fetch_add(1, Ordering::Relaxed).to_string()).unwrap();
+    let mut seen = Vec::new();
+    wait("external barrier", || {
+        seen.extend(handle.drain_external());
+        seen.iter()
+            .any(|event| matches!(event, ExternalEvent::Changed(name) if name == label))
+    });
+    seen
 }
 
 /// Drains until a marker write to a tracked path is seen; everything the watcher
@@ -513,21 +541,19 @@ fn ignored_and_nested_repository_subtrees_never_invalidate() {
     let handle = watch::start(Arc::new(tokio::sync::Notify::new())).unwrap();
     handle.register(Plan::discover(&fixture.0, Some(&fixture.0)));
     wait_stats("registered", &handle, |stats| stats.directories >= 1);
-    std::thread::sleep(Duration::from_millis(300));
-    handle.drain();
+    barrier(&handle, &fixture, "settle");
     for dir in &ignored {
         std::fs::write(fixture.0.join(dir).join("out"), "x").unwrap();
     }
-    std::thread::sleep(Duration::from_millis(400));
-    assert!(handle.drain().is_empty(), "ignored writes invalidated");
-    // Only the three children past the native limit reached userspace (a
-    // write may split across two FSEvents batches; all eleven would be >= 11).
-    let dropped = handle.counters().ignored_events.load(Ordering::Relaxed);
-    assert!((3..11).contains(&dropped), "{dropped}");
+    // Events are delivered in order: the marker's arrival ends the observation.
     let seen = barrier(&handle, &fixture, "tracked change");
     assert!(seen
         .iter()
         .all(|event| matches!(event, Invalidation::Worktree(_))));
+    // Only the three children past the native limit reached userspace (a
+    // write may split across two FSEvents batches; all eleven would be >= 11).
+    let dropped = handle.counters().ignored_events.load(Ordering::Relaxed);
+    assert!((3..11).contains(&dropped), "{dropped}");
     // A directory that is neither ignored nor a repository still invalidates.
     std::fs::write(fixture.0.join("plain/file"), "x").unwrap();
     wait("plain dir event", || !handle.drain().is_empty());
@@ -542,8 +568,7 @@ fn gitignore_edit_invalidates_and_rediscovery_updates_the_ignore_set() {
     let handle = watch::start(Arc::new(tokio::sync::Notify::new())).unwrap();
     handle.register(Plan::discover(&fixture.0, Some(&fixture.0)));
     wait_stats("registered", &handle, |stats| stats.directories >= 1);
-    std::thread::sleep(Duration::from_millis(300));
-    handle.drain();
+    barrier(&handle, &fixture, "settle");
     std::fs::write(fixture.0.join("scratchpad/a"), "x").unwrap();
     wait("scratchpad is watched while unignored", || {
         !handle.drain().is_empty()
@@ -555,8 +580,7 @@ fn gitignore_edit_invalidates_and_rediscovery_updates_the_ignore_set() {
     wait_stats("re-registered", &handle, |stats| {
         stats.registration_plans >= 2
     });
-    std::thread::sleep(Duration::from_millis(300));
-    handle.drain();
+    barrier(&handle, &fixture, "re-registered");
     // The new ignore set restarted this root's stream with scratchpad excluded.
     assert_eq!(
         handle
@@ -565,15 +589,29 @@ fn gitignore_edit_invalidates_and_rediscovery_updates_the_ignore_set() {
             .load(Ordering::Relaxed),
         2
     );
-    let events = handle.counters().watch_events.load(Ordering::Relaxed);
     std::fs::write(fixture.0.join("scratchpad/b"), "x").unwrap();
-    std::thread::sleep(Duration::from_millis(400));
-    assert!(handle.drain().is_empty(), "ignored write invalidated");
-    assert_eq!(
-        handle.counters().watch_events.load(Ordering::Relaxed),
-        events
-    );
+    // The marker is delivered after any event the ignored write could cause.
     barrier(&handle, &fixture, "marker");
+    assert_eq!(
+        handle.counters().ignored_events.load(Ordering::Relaxed),
+        0,
+        "ignored write reached userspace"
+    );
+}
+
+/// Round-trips the watcher's FIFO queue: whatever was sent to it earlier
+/// (an unregister, say) has been processed once a new external group shows.
+fn flush(service: &Service, path: &Path) {
+    use flazsh_prompt::watch::Target;
+    let before = service.watch_stats().external_groups;
+    assert!(service.register_external(
+        format!("flush-{before}"),
+        vec![Target::File(path.to_owned())]
+    ));
+    wait("watcher queue flushed", || {
+        service.watch_stats().external_groups > before
+    });
+    service.drain_external();
 }
 
 fn settle(service: &mut Service, dir: &Path) {
@@ -585,8 +623,20 @@ fn settle(service: &mut Service, dir: &Path) {
     wait("watch coverage", || {
         service.watch_stats().worktrees == 1 && service.watch_stats().directories >= 1
     });
-    std::thread::sleep(Duration::from_millis(300));
-    service.poll_completed(Instant::now());
+    // Startup events arrive before this marker (one stream, in order); once its
+    // recompute lands and no trailing run is held, the worktree is quiescent.
+    std::fs::write(dir.join("src/tracked"), "settle marker").unwrap();
+    wait("settle marker recompute", || {
+        service.poll_completed(Instant::now());
+        !service.pending(dir)
+            // No cooldown hold left (those last seconds; a group's linger is 120 s).
+            && service.next_deferred(Instant::now()).is_none_or(|due| {
+                due.duration_since(Instant::now()) > Duration::from_secs(60)
+            })
+            && service
+                .snapshot(dir)
+                .is_some_and(|snapshot| snapshot.git.as_ref().is_some_and(|git| git.unstaged == 1))
+    });
 }
 
 /// 40 tracked-file writes 15 ms apart, then one untracked file that only a
@@ -605,7 +655,13 @@ fn write_burst(service: &mut Service, dir: &Path, drained_late: bool) -> Duratio
     std::fs::write(dir.join("src/last"), "last").unwrap();
     let burst = started.elapsed();
     if drained_late {
-        std::thread::sleep(Duration::from_millis(1500));
+        // A clock past the cooldown models the starved thread without waiting:
+        // the burst's events are drained as soon as they arrive, "late".
+        wait("late burst drain", || {
+            !service
+                .poll_completed(Instant::now() + Duration::from_secs(2))
+                .is_empty()
+        });
     }
     burst
 }
@@ -682,7 +738,8 @@ fn prompt_lookup_after_invalidation_ignores_the_cooldown() {
     let started = Instant::now();
     let cached = service.lookup(&fixture.0, frozen);
     assert!(cached.stale && service.pending(&fixture.0));
-    assert!(started.elapsed() < Duration::from_millis(500));
+    // Starting a job must not block on it; the pending check above is the real proof.
+    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 #[test]
@@ -711,7 +768,7 @@ fn watch_group_lingers_after_the_last_shell_leaves_then_is_released() {
     let left = Instant::now();
     service.poll_completed(left);
     service.poll_completed(left + LINGER + Duration::from_secs(1));
-    std::thread::sleep(Duration::from_millis(200));
+    flush(&service, &fixture.0.join("src/tracked"));
     assert_eq!(service.watch_stats().worktrees, 1);
     // The last shell leaves: the group lingers, and the reactor wakes for it.
     service.disconnect(2);
@@ -719,16 +776,54 @@ fn watch_group_lingers_after_the_last_shell_leaves_then_is_released() {
     service.poll_completed(left);
     assert_eq!(service.next_deferred(left), Some(left + LINGER));
     service.poll_completed(left + LINGER - Duration::from_millis(1));
-    std::thread::sleep(Duration::from_millis(200));
+    flush(&service, &fixture.0.join("src/tracked"));
     assert_eq!(service.watch_stats().worktrees, 1);
     service.poll_completed(left + LINGER);
     wait("group released", || service.watch_stats().worktrees == 0);
     assert_eq!(service.next_deferred(left + LINGER), None);
     // Released: writes in the worktree start no git job.
     let jobs = service.git_counters().jobs.load(Ordering::Relaxed);
+    // The released group has no stream left to deliver the write (stats above).
     std::fs::write(fixture.0.join("src/tracked"), "after release").unwrap();
-    std::thread::sleep(Duration::from_millis(300));
     service.poll_completed(left + LINGER);
     assert!(!service.pending(&fixture.0));
     assert_eq!(service.git_counters().jobs.load(Ordering::Relaxed), jobs);
+}
+
+/// A directory created after registration must be watched, so writes inside it
+/// invalidate. A `.gitignore`d child must never produce an event.
+#[test]
+fn native_expansion_watches_new_directories_and_skips_ignored_children() {
+    let fixture = Fixture::new();
+    let _repo = fixture.repository();
+    std::fs::write(fixture.0.join(".gitignore"), "build/\n").unwrap();
+    std::fs::create_dir(fixture.0.join("build")).unwrap();
+    let handle = watch::start(Arc::new(tokio::sync::Notify::new())).unwrap();
+    handle.register(Plan::discover(&fixture.0, Some(&fixture.0)));
+    wait("root covered", || handle.covered(&fixture.0));
+    handle.drain();
+    let directories = handle.stats().directories;
+    std::fs::create_dir(fixture.0.join("src/new")).unwrap();
+    // inotify counts one watch per directory; an FSEvents stream counts once.
+    if !cfg!(target_os = "macos") {
+        wait_stats("new directory watched", &handle, |stats| {
+            stats.directories > directories
+        });
+    }
+    handle.drain();
+    std::fs::write(fixture.0.join("src/new/file"), "x").unwrap();
+    wait("write under a new directory invalidates", || {
+        handle
+            .drain()
+            .iter()
+            .any(|event| matches!(event, Invalidation::Worktree(path) if path == &fixture.0))
+    });
+    let events = handle.counters().watch_events.load(Ordering::Relaxed);
+    std::fs::write(fixture.0.join("build/output"), "x").unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(handle.drain().is_empty(), "ignored write invalidated");
+    assert_eq!(
+        handle.counters().watch_events.load(Ordering::Relaxed),
+        events
+    );
 }

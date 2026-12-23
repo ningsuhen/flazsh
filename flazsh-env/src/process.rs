@@ -26,7 +26,9 @@ struct OwnedGroup {
 }
 impl OwnedGroup {
     fn exited(&self) -> Result<bool, Failure> {
+        // SAFETY: `siginfo_t` is a plain C struct of integers for which all-zero bytes is a valid value.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a live, writable `siginfo_t`; `waitid` with WNOWAIT|WNOHANG only reads child state and fills it, with no other preconditions.
         let result = unsafe {
             libc::waitid(
                 libc::P_PID,
@@ -41,12 +43,14 @@ impl OwnedGroup {
         #[cfg(target_os = "macos")]
         let pid = info.si_pid;
         #[cfg(not(target_os = "macos"))]
+        // SAFETY: `info` was filled by a successful `waitid`, so reading the `si_pid` union member is valid.
         let pid = unsafe { info.si_pid() };
         Ok(pid != 0)
     }
     fn finish(&mut self) -> Result<std::process::ExitStatus, Failure> {
         // WNOWAIT keeps the leader PID reserved. Signal only the process group
         // created by this Command, before reaping, avoiding PID reuse hazards.
+        // SAFETY: `kill` takes plain integers and has no memory preconditions; `-self.group` targets the process group this struct created, whose leader is not yet reaped.
         unsafe {
             libc::kill(-self.group, libc::SIGKILL);
         }
@@ -63,7 +67,9 @@ impl Drop for OwnedGroup {
     }
 }
 fn nonblocking(descriptor: libc::c_int) -> Result<(), Failure> {
+    // SAFETY: `fcntl(F_GETFL)` takes only an fd and an integer command; an invalid fd just returns -1, handled below.
     let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+    // SAFETY: `fcntl(F_SETFL)` takes plain integers; an invalid fd just returns -1, handled here.
     if flags < 0 || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
     {
         Err(Failure::io(std::io::Error::last_os_error()))
@@ -190,6 +196,7 @@ fn command(
             .min(Duration::from_millis(20))
             .as_millis() as i32)
             .max(1);
+        // SAFETY: `descriptors` is a live mutable slice and `len` matches it, so `poll` reads and writes only valid `pollfd` entries.
         let polled = unsafe {
             libc::poll(
                 descriptors.as_mut_ptr(),

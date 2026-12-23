@@ -25,6 +25,9 @@ pub struct Session {
     environment_epoch: u64,
     /// Client tty (from HELLO).
     pub tty: String,
+    /// Exit status and background-job count of the session's last PROMPT_CONTEXT.
+    prompt_exit: Option<i32>,
+    prompt_jobs: u64,
 }
 
 impl Session {
@@ -40,8 +43,19 @@ impl Session {
             environment_generation: 0,
             environment_epoch: 0,
             tty,
+            prompt_exit: None,
+            prompt_jobs: 0,
         }
     }
+}
+
+/// A session's last-known state for the STATUS op: its directory and the
+/// exit status and background jobs of its most recent prompt.
+#[derive(Debug, Clone)]
+pub struct SessionStatus {
+    pub cwd: String,
+    pub prompt_exit: Option<i32>,
+    pub prompt_jobs: u64,
 }
 
 /// The mutable core, guarded by a single lock. Kept small so the reactor never
@@ -90,10 +104,13 @@ pub struct DaemonState {
     inner: Arc<Mutex<Inner>>,
     pub prompt: Arc<crate::prompt::Prompt>,
     pub environment: Arc<crate::environment::Lane>,
+    pub hints: Arc<crate::hints::Hints>,
     history: Arc<Mutex<Option<(flazsh_service::Service, bool)>>>,
     /// Frozen search tokens each connection still holds; closed on disconnect so
     /// a killed picker cannot exhaust the service's search slots.
     searches: Arc<Mutex<std::collections::HashMap<u64, Vec<u64>>>>,
+    /// The STATUS op, off by default (`FLAZSH_STATUS=on` turns it on).
+    status_enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 impl std::fmt::Debug for DaemonState {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -114,9 +131,21 @@ impl DaemonState {
             inner: Arc::new(Mutex::new(Inner::new(boot_id))),
             prompt: Arc::new(crate::prompt::Prompt::default()),
             environment: Arc::new(crate::environment::Lane::default()),
+            hints: Arc::default(),
             history: Arc::new(Mutex::new(None)),
             searches: Arc::default(),
+            status_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Turn the STATUS op on (`FLAZSH_STATUS=on`). Off by default.
+    pub fn enable_status(&self) {
+        self.status_enabled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn status_enabled(&self) -> bool {
+        self.status_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The daemon boot id (stable for the process lifetime).
@@ -191,6 +220,40 @@ impl DaemonState {
             .sessions
             .get(&id)
             .is_some_and(|session| session.token == token)
+    }
+
+    /// The session's last-known state (cwd, last prompt's exit status and jobs)
+    /// for the STATUS op; `None` once the session is gone.
+    pub fn session_status(&self, id: u64) -> Option<SessionStatus> {
+        self.inner.lock().sessions.get(&id).map(|s| SessionStatus {
+            cwd: s.cwd.clone(),
+            prompt_exit: s.prompt_exit,
+            prompt_jobs: s.prompt_jobs,
+        })
+    }
+
+    /// The newest session whose shell has `pid` (tmux `#{pane_pid}`), so a status
+    /// bar's own connection can read a pane's jobs and exit status.
+    pub fn session_status_for_pid(&self, pid: u32) -> Option<SessionStatus> {
+        let inner = self.inner.lock();
+        inner
+            .sessions
+            .values()
+            .filter(|s| s.pid == pid)
+            .max_by_key(|s| s.session_id)
+            .map(|s| SessionStatus {
+                cwd: s.cwd.clone(),
+                prompt_exit: s.prompt_exit,
+                prompt_jobs: s.prompt_jobs,
+            })
+    }
+
+    /// Record the exit status and background jobs of a session's PROMPT_CONTEXT.
+    pub fn record_prompt_context(&self, id: u64, exit_status: i32, jobs: u64) {
+        if let Some(s) = self.inner.lock().get_mut(id) {
+            s.prompt_exit = Some(exit_status);
+            s.prompt_jobs = jobs;
+        }
     }
 
     /// Update a session's cwd (CHPWD).

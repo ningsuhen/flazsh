@@ -100,7 +100,7 @@ Reply HELLO_ACK:
 - F5 server_caps      : string
 - F6 history_index_generation : u64 (currently 0)
 
-Server capabilities: `transport`; `prompt` when enabled; `suggest,search,detail,jump`
+Server capabilities: `transport`; `prompt` when enabled; `suggest,search,detail,jump,completion`
 when history is readable; `hist,gap-audit` when writable; `env` when enabled.
 
 ### PING (client→daemon)
@@ -175,7 +175,7 @@ account for lost ranges. The client discards retained actual events through the
 watermark. A watermark must never be presented as proof lost commands exist.
 RESUME_ACK uses this same accounted cursor, including durable loss audits.
 
-### PROMPT_CONTEXT (client→daemon, at precmd, non-blocking)
+### PROMPT_CONTEXT (client→daemon, at precmd)
 - F4 cwd            : bytes
 - F5 COLUMNS        : u64
 - F6 exit_status    : i32
@@ -191,9 +191,36 @@ Reply PROMPT_RESULT:
 - F7 right_prompt_text : bytes (escaped, never evaluated)
 - F8 project_root : bytes (empty if unknown)
 - F9 project_kind : text (empty if unknown)
-The daemon may later push PROMPT_UPDATE (same fields) when a git refresh lands and
-prompt_generation still matches; the client repaints only while ZLE is active,
-preserving BUFFER/CURSOR.
+The module always sends `sync` (F11) and waits at most 50 ms for PROMPT_RESULT, then prints a
+plain fallback. A later PROMPT_RESULT of the same generation repaints once, only while BUFFER is
+empty. A `sync` request gets no PROMPT_UPDATE; for a directory with no git state yet, a shell's
+first PROMPT_RESULT there waits for the first git job, at most 30 ms, and its later ones do not
+wait. Without `sync` the daemon may push PROMPT_UPDATE (same fields) when a git refresh lands and
+prompt_generation still matches; the module ignores it.
+
+Failure hints (`FLAZSH_HINTS=show`; off by default, and then every PROMPT_RESULT stays at
+ten fields). When the command that just failed gets a hint, PROMPT_RESULT appends:
+- F10 hint_id : u64 (0 = nothing to apply, or a text-only hint)
+- F11 hint_fix : bytes (the candidate on show, at most 512 bytes, no control bytes; empty when F10 is 0)
+- F12 hint_index : u64 (1-based; 0 when F10 is 0)
+- F13 hint_count : u64
+The **row** (`help: <message>   Ctrl+Space apply | 1/3   <label>`, zsh prompt escapes) is
+the first line of F5 prompt_text. No row, no F10-F13: the prompt is unchanged. A hint is
+offered only for a fresh failure (a BEGIN with its END, then this prompt); an empty Enter
+repeats `$?` with no BEGIN and gets none. The daemon waits a few milliseconds for the hint;
+past that there is no row, and none is added later.
+
+### HINT_NEXT (client→daemon, Ctrl+Space on a fix already in the buffer)
+- F4 hint_id : u64 (F10 of the PROMPT_RESULT)
+Reply HINT_RESULT: echo F0-F3, then
+- F4 hint_id : u64 (0 = unknown or stale id; nothing else matters)
+- F5 hint_index : u64 (1-based; 0 = wrapped past the last candidate: the user's own text)
+- F6 hint_count : u64
+- F7 hint_fix : bytes (the next candidate; after a wrap, candidate 1, armed for the next press)
+- F8 prompt_text : bytes (the prompt re-rendered with the row's new `i/n`; a wrap shows candidate 1 as 1/n)
+The daemon keeps the last PROMPT_CONTEXT of a connection while a hint is live, to re-render.
+No PROMPT_UPDATE is sent. The outcome needs no client message: the daemon infers it from
+the session's next BEGIN (text equals a candidate: applied unedited) and END (exit status).
 
 ### CONTEXT (client→daemon, at the first edit of a prompt, non-blocking)
 - F4 cwd        : bytes
@@ -213,7 +240,11 @@ pending or evicted context is answered from the global catalog with
 `context_generation` 0. Reply EDIT_RESULT:
 - F4 editor_generation : u64 (echo of F2)
 - F5 suggestion         : bytes (ghost text after the buffer; empty = none)
-- F6 highlight_spans    : bytes (reserved, empty)
+- F6 highlight_spans    : bytes (empty unless the daemon runs with FLAZSH_HIGHLIGHT=1, default off).
+  One `start end style` line per span: character offsets (end exclusive), style one of
+  command, option, string, variable, comment, operator, redirect, error. Spans never overlap.
+  No spans for a line over 4096 bytes, invalid UTF-8 or nesting past 16. Non-empty spans tell
+  the module to apply them and retire the in-shell highlighter.
 - F7 alias_tip          : bytes (reserved, empty)
 - F8 candidate_id       : u64 (0 = none)
 - F9 catalog_generation : u64
@@ -221,6 +252,10 @@ pending or evicted context is answered from the global catalog with
 - F11 policy_version    : u64
 Clients drop a reply whose token, editor generation, prompt generation, buffer or
 cursor no longer match the live line.
+While a failure hint is live for this prompt generation and the buffer is empty or a strict
+prefix of its fix, F5 is the rest of the fix (the fix outranks history), with candidate_id 0
+(nothing to credit) and a non-zero context_generation (0 would make the client resend
+CONTEXT). Typed text that diverges from the fix gets the ordinary suggestion.
 
 ### EDIT_CANCEL (client→daemon)
 F0–F3 only (F2 editor_generation, F3 prompt_generation). Drops queued or running
@@ -235,8 +270,12 @@ queries_started, queries_cancelled, contexts_started, contexts_cancelled,
 edits_global_fallback, context_preps, context_prep_us, context_prep_max_us,
 refreshes, refresh_us, refresh_max_us, queued, then git, `sessions`, `env_cache_entries`
 (cached direnv exports), `context_models` (live suggestion models; idle ones are dropped
-after 10 minutes), `sqlite_connections` and `footprint_kb` (always last). The daemon logs the same line every
-5 minutes at INFO when any counter moved; `flazsh-ctl metrics` prints METRICS and STATS.
+after 10 minutes), `sqlite_connections`, `footprint_kb`, then `boot_ms` (the boot's Unix
+millisecond timestamp, present once the daemon has booted) and up to five
+`git_top_worktree_N=<jobs> jobs <seconds>s <path>` lines, busiest first, for the worktrees
+with the most git jobs (not decimal; skip them when parsing `name=value` pairs). The daemon
+logs the counter fields (no `boot_ms`, no worktree lines) every 5 minutes at INFO when any
+counter moved; `flazsh-ctl metrics` prints METRICS and STATS.
 
 ### SEARCH_SCOPE (client→daemon)
 - F4 kind : `global`, `directory`, or `session`
@@ -333,6 +372,29 @@ Reply METRICS_RESULT echoes F0–F3, then decimal aggregate counters:
 - F4 directory : bytes
 Updates session/environment context; replies OK. Does not record frecency.
 
+### STATUS (client→daemon, per-pane state for status bars)
+- F4 cwd : bytes (optional; absolute, NUL-free, UTF-8, at most 4096 bytes — else ERROR; empty or absent means the session's cwd)
+- F5 shell_pid : u32 (optional; the pane's shell, tmux `#{pane_pid}`. Jobs and exit status come from that shell's newest session; without it, or for an unknown pid, they read 0/empty)
+Requires the STATUS lane to be enabled (`FLAZSH_STATUS=on`; off by default, and then
+STATUS returns ERROR). A pure cache read: it never schedules a git job, so a status bar
+polling it adds no work to the daemon. Reply STATUS_RESULT echoes F0–F3, then:
+- F4 cwd : bytes
+- F5 branch : bytes (empty when not a git repository)
+- F6 staged : u32
+- F7 unstaged : u32
+- F8 untracked : u32
+- F9 ahead : u32
+- F10 behind : u32
+- F11 stashes : u32
+- F12 stale : u8 (1 = no cached snapshot, or the snapshot is stale)
+- F13 project_root : bytes (empty if unknown)
+- F14 project_kind : text (empty if unknown)
+- F15 jobs : u64 (background jobs from the session's last PROMPT_CONTEXT; 0 when none)
+- F16 exit_status : i32 (from the session's last PROMPT_CONTEXT; empty when none)
+`flazsh-ctl status-line [dir [shell-pid]]` renders this as a compact tmux status-bar line, so a
+status bar reads the daemon's cached state over the existing socket instead of forking
+`git status` per pane per refresh.
+
 ### VISIT (client→daemon, optional directory tracking)
 - F4 directory : absolute path bytes, nonempty, NUL-free, at most 4096 bytes
 - F5 timestamp_ms : nonnegative Unix epoch milliseconds
@@ -347,6 +409,27 @@ Reply JUMP_RESULT:
 - F4 directory : exact destination bytes; empty means no match
 Returns the highest frecency match, with stable last-visit/path tie breaks.
 The CLI writes the destination followed by NUL; shell adapters use quoted builtin cd.
+
+### COMPLETION (client→daemon, explicit completion key; never on the prompt or keystroke path)
+- F4 prefix : bytes (the buffer up to the cursor; 0..512 bytes, valid UTF-8 and NUL-free; empty returns none)
+- F5 limit  : u64 (1..16; larger values are clamped to 16, 0 returns none)
+Reply COMPLETION_RESULT:
+- F4 count      : u64
+- F5.. candidate : `count` history commands that start with the prefix and are longer than it, best first
+Ranking and eligibility are the ghost-text policy (displayable, typo-free, one-off commands
+need a longer prefix) but with no confidence gate: a close race returns both. The prefix is
+matched byte for byte against the global catalog (no per-session context).
+No candidates is `count` 0, not an error. Requires the `completion` capability. The shell
+side is opt-in (`FLAZSH_COMPLETION_ENABLED=1`, default off): `flazsh-ctl complete <prefix>`
+prints the candidates NUL-terminated.
+
+### RECENT (client→daemon, Up/Down key; never on the keystroke path)
+- F4 prefix : bytes (0..512 bytes, NUL-free; raw bytes, so a truncated multi-byte prefix matches; empty means every command)
+- F5 limit  : u64 (clamped to 32)
+Reply COMPLETION_RESULT (same shape as COMPLETION): history commands that start with the prefix and
+are longer than it, most recently run in any session first. Displayable commands only; no score,
+typo or one-off filter. Requires the `completion` capability. The shell side is opt-in
+(`FLAZSH_GLOBAL_UPDOWN=1`, default off): Up/Down call `flazsh-ctl recent <prefix>` once per walk.
 
 ### ENV_BEGIN / ENV_PART / ENV_RESOLVE (client→daemon)
 Environment transactions carry typed data, never executable shell text.
@@ -410,8 +493,6 @@ Path dependency: `flazsh-history = { path = "../flazsh-history" }`.
 Workspace rusqlite pinned to `0.41.1` (bundled; SQLite 3.54.1 actual, ≥3.51.3
 WAL-reset floor; avoids link conflicts).
 
-## Caching / never-wrong / oracle
-See spec §Caching and §Never wrong. Every answer is a pure function of inputs +
-generation; generations carry the daemon boot id (restart ⇒ cold). The shadow
-oracle recomputes 1% of hits uncached; a mismatch disables that cache class and
-becomes a test. Gate: zero oracle mismatches across the 300-pane soak.
+## Caching
+Caches live in the daemon's memory, so a restart starts cold. Replies carry the request's
+generations, and a client drops one that no longer matches the live line.

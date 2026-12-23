@@ -2,6 +2,9 @@
 //! run on native workers. Durable writes never wait for catalog reconstruction.
 mod context;
 mod memory;
+#[doc(hidden)]
+pub mod refit;
+pub mod replay;
 pub use memory::footprint_kb;
 mod scopes;
 pub use scopes::SearchScope;
@@ -14,6 +17,7 @@ use flazsh_history::{
     suggest::{Catalog, ContextSnapshot, Suggestion},
     Event, GapReceipt, History, RecordingGap, Watermark,
 };
+use flazsh_metrics::{model::AtomicHistogram, Histogram};
 use rusqlite::params;
 use std::{
     collections::{HashMap, VecDeque},
@@ -126,6 +130,17 @@ pub enum Request {
         query: Vec<u8>,
         now: i64,
     },
+    /// History commands that extend `prefix`, best first, at most `limit` (16).
+    Completion {
+        prefix: Vec<u8>,
+        limit: usize,
+    },
+    /// Up/Down history: commands extending `prefix` (may be empty), newest first across
+    /// every session, at most `limit` (32).
+    Recent {
+        prefix: Vec<u8>,
+        limit: usize,
+    },
     /// Exact original command bytes; occurrences ordered newest first. Offset
     /// pagination is deliberately read-only and not a frozen search session.
     Detail {
@@ -157,6 +172,7 @@ pub enum Response {
     Suggestion(Option<Suggestion>),
     Search { token: u64, page: Page },
     Jump(Option<Vec<u8>>),
+    Completion(Vec<Arc<[u8]>>),
     Detail(Vec<Occurrence>),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,6 +305,8 @@ struct OptionalState {
     refreshes: AtomicUsize,
     refresh_us: AtomicUsize,
     refresh_max_us: AtomicUsize,
+    context_prep_hist: AtomicHistogram,
+    refresh_hist: AtomicHistogram,
 }
 impl OptionalState {
     fn record_prep(&self, started: Instant) {
@@ -296,12 +314,14 @@ impl OptionalState {
         self.context_preps.fetch_add(1, Ordering::AcqRel);
         self.context_prep_us.fetch_add(us, Ordering::AcqRel);
         self.context_prep_max_us.fetch_max(us, Ordering::AcqRel);
+        self.context_prep_hist.record(us as u64);
     }
     fn record_refresh(&self, started: Instant) {
         let us = started.elapsed().as_micros().min(usize::MAX as u128) as usize;
         self.refreshes.fetch_add(1, Ordering::AcqRel);
         self.refresh_us.fetch_add(us, Ordering::AcqRel);
         self.refresh_max_us.fetch_max(us, Ordering::AcqRel);
+        self.refresh_hist.record(us as u64);
     }
 }
 #[cfg(test)]
@@ -330,8 +350,18 @@ pub struct OptionalStats {
     pub refreshes: usize,
     pub refresh_us: usize,
     pub refresh_max_us: usize,
+    pub context_prep_hist: Histogram,
+    pub refresh_hist: Histogram,
 }
 impl OptionalStats {
+    /// Latency histograms, named as the snapshot store and the dashboard expect them.
+    pub fn histograms(&self) -> Vec<(&'static str, Histogram)> {
+        vec![
+            ("context_prep", self.context_prep_hist),
+            ("refresh", self.refresh_hist),
+        ]
+    }
+
     /// Stable `name -> value` view shared by the STATS op and the periodic log line.
     pub fn pairs(&self) -> [(&'static str, usize); 12] {
         [
@@ -488,6 +518,8 @@ impl Service {
             refreshes: self.optional.refreshes.load(Ordering::Acquire),
             refresh_us: self.optional.refresh_us.load(Ordering::Acquire),
             refresh_max_us: self.optional.refresh_max_us.load(Ordering::Acquire),
+            context_prep_hist: self.optional.context_prep_hist.snapshot(),
+            refresh_hist: self.optional.refresh_hist.snapshot(),
         }
     }
     fn admit(&self, request: Request, cancellation: Option<Cancellation>) -> Result<Reply, Error> {
@@ -1224,15 +1256,16 @@ fn run_service(
                     Request::Suggest {
                         context: None,
                         prefix,
-                    } => Ok(Response::Suggestion(lane.global.suggest_cancellable(
-                        &prefix,
-                        || {
-                            pending
-                                .cancellation
-                                .as_ref()
-                                .is_some_and(Cancellation::cancelled)
-                        },
-                    ))),
+                    } => Ok(Response::Suggestion(
+                        lane.global
+                            .suggest_cancellable(&prefix, || {
+                                pending
+                                    .cancellation
+                                    .as_ref()
+                                    .is_some_and(Cancellation::cancelled)
+                            })
+                            .filter(|suggestion| suggestion.confident(&prefix)),
+                    )),
                     Request::Suggest {
                         context: Some(token),
                         prefix,
@@ -1247,15 +1280,18 @@ fn run_service(
                                 .as_ref()
                                 .is_some_and(Cancellation::cancelled)
                         };
-                        Ok(Response::Suggestion(match snapshot {
-                            Some(snapshot) => snapshot.suggest_cancellable(&prefix, cancelled),
-                            None => {
-                                query_optional
-                                    .edits_global_fallback
-                                    .fetch_add(1, Ordering::AcqRel);
-                                lane.global.suggest_cancellable(&prefix, cancelled)
+                        Ok(Response::Suggestion(
+                            match snapshot {
+                                Some(snapshot) => snapshot.suggest_cancellable(&prefix, cancelled),
+                                None => {
+                                    query_optional
+                                        .edits_global_fallback
+                                        .fetch_add(1, Ordering::AcqRel);
+                                    lane.global.suggest_cancellable(&prefix, cancelled)
+                                }
                             }
-                        }))
+                            .filter(|suggestion| suggestion.confident(&prefix)),
+                        ))
                     }
                     request => lane.handle(request),
                 };
@@ -1442,6 +1478,31 @@ fn validate(request: &Request) -> Result<usize, Error> {
             }
             prefix.len()
         }
+        // Read-op query bounds as typed errors. COMPLETION ranks a UTF-8
+        // catalog, so its prefix must be UTF-8; RECENT matches raw bytes (a
+        // truncated multi-byte prefix is legitimate), but NUL is refused in both,
+        // as VISIT refuses it in directories.
+        Request::Completion { prefix, .. } => {
+            if prefix.len() > 512 {
+                return Err(Error::Invalid("prefix size"));
+            }
+            if prefix.contains(&0) {
+                return Err(Error::Invalid("completion prefix contains NUL"));
+            }
+            if std::str::from_utf8(prefix).is_err() {
+                return Err(Error::Invalid("completion prefix must be UTF-8"));
+            }
+            prefix.len()
+        }
+        Request::Recent { prefix, .. } => {
+            if prefix.len() > 512 {
+                return Err(Error::Invalid("prefix size"));
+            }
+            if prefix.contains(&0) {
+                return Err(Error::Invalid("recent prefix contains NUL"));
+            }
+            prefix.len()
+        }
         Request::PrepareSearchScope { scope, .. } => scope.validate()?,
         Request::SearchOpen { query, .. }
         | Request::SearchScopedOpen { query, .. }
@@ -1525,7 +1586,11 @@ impl Lane {
             Request::Suggest {
                 context: None,
                 prefix,
-            } => Ok(Response::Suggestion(self.global.suggest(&prefix))),
+            } => Ok(Response::Suggestion(
+                self.global
+                    .suggest(&prefix)
+                    .filter(|suggestion| suggestion.confident(&prefix)),
+            )),
             Request::Suggest {
                 context: Some(_), ..
             } => Err(Error::Invalid("context must use prepared snapshot")),
@@ -1541,10 +1606,20 @@ impl Lane {
                 self.searches.remove(&token);
                 Ok(Response::Ready)
             }
+            Request::Completion { prefix, limit } => {
+                Ok(Response::Completion(self.global.complete(&prefix, limit)))
+            }
+            Request::Recent { prefix, limit } => {
+                Ok(Response::Completion(self.global.recent(&prefix, limit)))
+            }
             Request::Jump { query, now } => {
                 let directories = self.directories()?;
                 Ok(Response::Jump(
-                    search::jump(&directories, &query, now).map(Vec::from),
+                    search::jump(&directories, &query, now, |path| {
+                        use std::os::unix::ffi::OsStrExt;
+                        std::path::Path::new(std::ffi::OsStr::from_bytes(path)).is_dir()
+                    })
+                    .map(Vec::from),
                 ))
             }
             Request::Occurrences {
@@ -2230,5 +2305,21 @@ mod admission_tests {
             std::thread::yield_now();
         }
         assert_eq!(service.optional_stats().contexts_started, 1);
+    }
+}
+
+#[cfg(test)]
+mod histogram_tests {
+    use super::*;
+
+    #[test]
+    fn prep_and_refresh_samples_land_in_their_histograms() {
+        let state = OptionalState::default();
+        state.record_prep(Instant::now());
+        state.record_refresh(Instant::now());
+        state.record_refresh(Instant::now());
+        assert_eq!(state.context_prep_hist.snapshot().count(), 1);
+        assert_eq!(state.refresh_hist.snapshot().count(), 2);
+        assert_eq!(state.context_preps.load(Ordering::Acquire), 1);
     }
 }

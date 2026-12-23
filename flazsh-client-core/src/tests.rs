@@ -182,6 +182,7 @@ fn checked_span_copy_and_buffer_consume_reject_invalid_lengths_without_mutation(
     assert_eq!(codec::buffer_consume(&mut bytes, 6, 2), Ok(4));
     assert_eq!(&bytes[..4], b"cdef");
     let mut length = bytes.len();
+    // SAFETY: Pointers come from live local buffers; `length` is an initialized usize disjoint from `bytes`; a bad `consumed` is rejected before any write.
     unsafe {
         assert_eq!(
             flazsh_core_buffer_consume(bytes.as_mut_ptr(), bytes.len(), &mut length, usize::MAX),
@@ -198,6 +199,7 @@ struct FrameBytes([u8; size_of::<FlazshFrame>()]);
 fn ffi_rejects_null_alignment_address_overflow_and_input_output_overlap() {
     let mut frame = FrameBytes([0xa5; size_of::<FlazshFrame>()]);
     let pointer = frame.0.as_mut_ptr().cast::<FlazshFrame>();
+    // SAFETY: `pointer` addresses a live 16-aligned `FrameBytes`; null, misaligned and overlapping arguments are rejected by the FFI checks before any dereference.
     unsafe {
         assert_eq!(
             flazsh_core_frame_decode(ptr::null(), 1, pointer),
@@ -233,6 +235,7 @@ fn ffi_rejects_null_alignment_address_overflow_and_input_output_overlap() {
     let before = bytes;
     let fields = [raw(&bytes[..3])];
     let mut written = 777usize;
+    // SAFETY: Descriptors and buffers are live locals; the overlap cases are rejected by `disjoint` before any access, so no invalid read or write happens.
     unsafe {
         assert_eq!(
             flazsh_core_frame_encode(
@@ -250,6 +253,7 @@ fn ffi_rejects_null_alignment_address_overflow_and_input_output_overlap() {
     assert_eq!(bytes, before);
     assert_eq!(written, 777);
     let mut decimal = 99u64;
+    // SAFETY: Null, misaligned or overlapping arguments are rejected by the FFI checks before any dereference; valid ones address live locals.
     unsafe {
         assert_eq!(
             flazsh_core_decimal(ptr::null(), 1, &mut decimal),
@@ -265,6 +269,7 @@ fn ffi_success_has_borrowed_fields_and_error_offsets_are_unchanged() {
     let mut bytes = [0u8; 128];
     let mut written = 0;
     let mut frame = MaybeUninit::<FlazshFrame>::uninit();
+    // SAFETY: All pointers address live, aligned locals (`bytes`, `written`, uninitialized `frame`) that are disjoint; the FFI only writes `frame` and `written`.
     unsafe {
         assert_eq!(
             flazsh_core_frame_encode(
@@ -343,6 +348,7 @@ fn deterministic_adversarial_bytes_never_panic_and_failed_ffi_never_mutates_outp
             }
         }
         let mut frame = FrameBytes([0xa5; size_of::<FlazshFrame>()]);
+        // SAFETY: `bytes` is a live buffer and `frame` a live 16-aligned buffer sized for `FlazshFrame`, disjoint from each other; decode only writes `frame` on success.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             flazsh_core_frame_decode(bytes.as_ptr(), bytes.len(), frame.0.as_mut_ptr().cast())
         }));
@@ -358,5 +364,47 @@ fn deterministic_adversarial_bytes_never_panic_and_failed_ffi_never_mutates_outp
             }
         }
         let _ = codec::netstring_take(&bytes, case % 520);
+    }
+}
+
+/// The client decoder never panics on random or frame-shaped hostile input, and every success
+/// stays inside the input and the documented limits.
+#[test]
+fn random_bytes_never_panic_and_stay_in_bounds() {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let seeds: [&[u8]; 4] = [
+        b"18446744073709551615\t1\tPING\n",
+        b"4\t1\tEDIT\n99999999999999999999\tx",
+        b"9\t1\tOK\n3\tabc3\tdef",
+        b"0\t1\tPING\n",
+    ];
+    for round in 0..20_000 {
+        let mut input: Vec<u8> = if round % 2 == 0 {
+            (0..(next() % 400) as usize).map(|_| next() as u8).collect()
+        } else {
+            seeds[(next() % 4) as usize].to_vec()
+        };
+        for _ in 0..next() % 4 {
+            if !input.is_empty() {
+                let at = (next() % input.len() as u64) as usize;
+                input[at] = next() as u8;
+            }
+        }
+        if let Ok(frame) = codec::decode(&input) {
+            assert!(frame.consumed() <= input.len());
+            assert!(frame.field_count() <= codec::FIELD_LIMIT);
+            for index in 0..frame.field_count() {
+                assert!(frame.field(index).is_some());
+            }
+            assert!(frame
+                .operation()
+                .is_some_and(|op| op.len() <= codec::OP_LIMIT));
+        }
     }
 }

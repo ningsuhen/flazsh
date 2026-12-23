@@ -46,7 +46,7 @@ fn tick() callconv(.c) void {
     state.timer = false;
     if (f.client.owner == c.getpid()) {
         f.seti("_FLAZSH_UTILITY_TIMER", 0);
-        f.pump();
+        f.timerPump();
     }
 }
 pub fn schedule() void {

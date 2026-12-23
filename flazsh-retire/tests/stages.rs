@@ -58,6 +58,25 @@ fn histfile_parses_plain_extended_and_multiline_entries() {
     );
 }
 
+#[test]
+fn histfile_undoes_zsh_metafied_bytes_so_non_ascii_commands_import_intact() {
+    // The bytes zsh 5.9 wrote for these commands: it stores 0x83..=0xa2 as Meta (0x83) and the
+    // byte XOR 32, which hits UTF-8 continuation bytes.
+    let file = b": 7:0;echo a \xe2\x83\xa6\x83\xb2 b\n\
+: 8:0;echo caf\xc3\xa9 \xe6\x83\xb7\xa5\xe6\x83\xbc\xac\xe8\xaa\x83\xbe\n\
+: 9:0;echo \xf0\x83\xbf\x83\xba\x80 done \\\nnext\n";
+    let commands: Vec<String> = parse_histfile(file)
+        .into_iter()
+        .map(|entry| String::from_utf8(entry.command).unwrap())
+        .collect();
+    assert_eq!(
+        commands,
+        ["echo a → b", "echo café 日本語", "echo 🚀 done \nnext"]
+    );
+    // A lone Meta at the end of a line is kept, not dropped.
+    assert_eq!(parse_histfile(b"x\x83\n")[0].command, b"x\x83");
+}
+
 struct FakeProbe(bool);
 impl Probe for FakeProbe {
     fn daemon_reachable(&self) -> bool {
@@ -314,6 +333,26 @@ fn histfile_location_comes_from_the_config_and_histdb_is_imported_without_duplic
 }
 
 #[test]
+fn a_histdb_that_is_flazshs_own_database_is_not_imported_into_itself() {
+    let mut home = Home::new("samefile", false, &[(".zshrc", "PROMPT=x\n")]);
+    // flazsh keeps the histdb schema, so `$HISTDB_FILE` and `$FLAZSH_HISTORY_DB` can be one
+    // file; here the first reaches it through a symlink.
+    let database = home.layout.home.join(".local/share/flazsh/history.db");
+    fs::create_dir_all(home.layout.home.join(".histdb")).unwrap();
+    symlink(&database, home.layout.home.join(".histdb/zsh-history.db")).unwrap();
+    home.layout.database = Some(database.clone());
+    home.run(Stage::Backup);
+    home.run(Stage::Import);
+    assert_eq!(home.commands(), ["existing", "git status", "make test"]);
+    let rows: i64 = History::open_readonly(&database)
+        .unwrap()
+        .connection()
+        .query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 3, "the database's own row was appended to itself");
+}
+
+#[test]
 fn stages_are_gated_ordered_and_dry_by_default() {
     let home = Home::new(
         "gates",
@@ -377,4 +416,31 @@ fn stages_are_gated_ordered_and_dry_by_default() {
         fs::read_to_string(home.dir().join(".zshrc")).unwrap(),
         "mine\n"
     );
+}
+
+#[test]
+fn help_exits_zero() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_flazsh-retire"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("usage: flazsh-retire"));
+    let bin = env!("CARGO_BIN_EXE_flazsh-retire");
+    let version = std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(version.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        format!("flazsh-retire {}", env!("CARGO_PKG_VERSION"))
+    );
+    let bad = std::process::Command::new(bin)
+        .arg("no-such-command")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(err.starts_with("usage: flazsh-retire"), "{err}");
 }

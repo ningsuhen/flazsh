@@ -399,7 +399,7 @@ fn millisecond_wire_times_preserve_second_based_histdb_queries() {
 }
 
 fn assert_same_usage(left: &flazsh_history::Corpus, right: &flazsh_history::Corpus) {
-    let summary = |corpus: &flazsh_history::Corpus| -> Vec<(i64, Vec<u8>, u64, i64)> {
+    let summary = |corpus: &flazsh_history::Corpus| -> Vec<(i64, Vec<u8>, u64, i64, u32)> {
         corpus
             .usage()
             .iter()
@@ -409,6 +409,7 @@ fn assert_same_usage(left: &flazsh_history::Corpus, right: &flazsh_history::Corp
                     usage.text.to_vec(),
                     usage.occurrences,
                     usage.last_seen,
+                    usage.not_found,
                 )
             })
             .collect()
@@ -456,4 +457,307 @@ fn incremental_corpus_matches_a_full_load_and_reloads_after_deletes() {
         .usage()
         .iter()
         .all(|usage| &*usage.text != b"git status"));
+}
+
+fn finish(sequence: u64, begin_sequence: u64, exit_status: i32) -> Event {
+    Event {
+        session: "shell-one".into(),
+        sequence,
+        kind: EventKind::End {
+            begin_sequence,
+            exit_status,
+            finished: 20000,
+        },
+    }
+}
+
+#[test]
+fn forget_erases_settled_runs_keeps_replayable_and_running_ones_and_readers_reload() {
+    let database = Database::new();
+    let mut history = database.open();
+    history
+        .commit(&[
+            begin(1, b"exitr"),
+            finish(2, 1, 127),
+            begin(3, b"exit"),
+            finish(4, 3, 0),
+            begin(5, b"exitr"),
+        ])
+        .unwrap();
+    // Sequence 6 is outstanding, so 7 and 8 sit above the watermark.
+    history
+        .commit(&[begin(7, b"exitr"), finish(8, 7, 127)])
+        .unwrap();
+    let reader = History::open_readonly(&database.0).unwrap();
+    let mut corpus = reader.corpus(100).unwrap();
+    let runs = history.command_runs().unwrap();
+    let texts: Vec<_> = runs.iter().map(|run| run.text.as_slice()).collect();
+    assert_eq!(texts, [&b"exitr"[..], b"exit"], "most recent first");
+    assert_eq!((runs[0].runs, runs[0].not_found), (3, 2));
+    let typo = runs[0].id;
+
+    let forgotten = history.forget(&[typo]).unwrap();
+    assert_eq!(
+        (forgotten.commands, forgotten.runs, forgotten.kept),
+        (0, 1, 2),
+        "the running and the replayable run stay"
+    );
+    // The running command's END still finds its BEGIN; the watermark closes.
+    let watermarks = history.commit(&[finish(6, 5, 127)]).unwrap();
+    assert_eq!(watermarks[0].sequence, 8);
+    let forgotten = history.forget(&[typo]).unwrap();
+    assert_eq!(
+        (forgotten.commands, forgotten.runs, forgotten.kept),
+        (1, 2, 0)
+    );
+    assert_eq!(history.forget(&[typo]).unwrap(), Default::default());
+
+    let runs = history.command_runs().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!((runs[0].text.as_slice(), runs[0].runs), (&b"exit"[..], 1));
+    assert!(reader.advance(&mut corpus, 100).unwrap(), "deletes reload");
+    assert!(corpus.usage().iter().all(|usage| &*usage.text != b"exitr"));
+    // A new run of the same text records normally after its row was erased.
+    history.commit(&[begin(9, b"exitr")]).unwrap();
+    assert_eq!(history.command_runs().unwrap().len(), 2);
+}
+
+#[test]
+fn a_late_127_reaches_the_corpus_incrementally_and_after_a_full_load() {
+    let database = Database::new();
+    let mut history = database.open();
+    let reader = History::open_readonly(&database.0).unwrap();
+    let not_found = |corpus: &flazsh_history::Corpus, text: &[u8]| {
+        let usage = corpus.usage().iter().find(|usage| &*usage.text == text);
+        usage.map(|usage| (usage.occurrences, usage.not_found))
+    };
+    history
+        .commit(&[begin(1, b"git status"), finish(2, 1, 0)])
+        .unwrap();
+    let mut corpus = reader.corpus(100).unwrap();
+    // The typo's BEGIN lands before its END: folded while its status is unknown.
+    history.commit(&[begin(3, b"cladue")]).unwrap();
+    assert!(reader.advance(&mut corpus, 100).unwrap());
+    assert_eq!(not_found(&corpus, b"cladue"), Some((1, 0)));
+    // A full load taken now must also remember the unfinished run.
+    let mut reloaded = reader.corpus(100).unwrap();
+    history.commit(&[finish(4, 3, 127)]).unwrap();
+    assert!(reader.advance(&mut corpus, 100).unwrap(), "END settles it");
+    assert!(reader.advance(&mut reloaded, 100).unwrap());
+    assert_eq!(not_found(&corpus, b"cladue"), Some((1, 1)));
+    assert_same_usage(&corpus, &reader.corpus(100).unwrap());
+    assert_same_usage(&reloaded, &corpus);
+    assert!(!reader.advance(&mut corpus, 100).unwrap(), "settled once");
+    // A run that finishes normally changes nothing it need not.
+    history.commit(&[begin(5, b"git status")]).unwrap();
+    assert!(reader.advance(&mut corpus, 100).unwrap());
+    history.commit(&[finish(6, 5, 1)]).unwrap();
+    assert!(!reader.advance(&mut corpus, 100).unwrap());
+    assert_eq!(not_found(&corpus, b"git status"), Some((2, 0)));
+    // Once it runs for real, the command is found again.
+    history
+        .commit(&[begin(7, b"cladue"), finish(8, 7, 0)])
+        .unwrap();
+    assert!(reader.advance(&mut corpus, 100).unwrap());
+    assert_eq!(not_found(&corpus, b"cladue"), Some((2, 1)));
+    assert_same_usage(&corpus, &reader.corpus(100).unwrap());
+}
+
+#[test]
+fn a_wal_grown_behind_a_reader_shrinks_back_under_the_limit_with_every_row_kept() {
+    let database = Database::new();
+    let mut history = database.open();
+    let wal = database.0.with_extension("db-wal");
+    let command = vec![b'x'; 16 * 1024];
+    let mut sequence = 0;
+    let mut write = |history: &mut History, count: u64| {
+        for _ in 0..count {
+            sequence += 2;
+            history
+                .commit(&[begin(sequence - 1, &command), end(sequence, sequence - 1)])
+                .unwrap();
+        }
+    };
+    // A reader holds a snapshot, so no checkpoint can reset the WAL meanwhile.
+    let reader = rusqlite::Connection::open(&database.0).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM history", [], |row| row.get(0))
+        .unwrap();
+    write(&mut history, 400);
+    let grown = std::fs::metadata(&wal).unwrap().len();
+    assert!(grown > flazsh_history::WAL_LIMIT_BYTES as u64, "{grown}");
+    reader.execute_batch("COMMIT").unwrap();
+    drop(reader);
+    // The file has other writers (the utility ledger, the hints store), and the
+    // writer that restarts the log truncates it to its own limit. So the writes
+    // after the release go through another counted connection, not History.
+    let other =
+        flazsh_history::Lean::new(rusqlite::Connection::open(&database.0).unwrap()).unwrap();
+    other
+        .execute_batch("CREATE TABLE IF NOT EXISTS ledger(blob BLOB)")
+        .unwrap();
+    for _ in 0..300 {
+        other
+            .execute("INSERT INTO ledger(blob) VALUES(zeroblob(16384))", [])
+            .unwrap();
+    }
+    let after = std::fs::metadata(&wal).unwrap().len();
+    assert!(
+        after <= flazsh_history::WAL_LIMIT_BYTES as u64,
+        "{after} after {grown}"
+    );
+    drop(history);
+    let reopened = rusqlite::Connection::open(&database.0).unwrap();
+    let rows: i64 = reopened
+        .query_row("SELECT count(*) FROM history", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 400);
+}
+
+/// The history file holds every command typed: owner-only, whatever the umask, like zsh's own.
+#[test]
+fn history_files_are_owner_only_new_or_inherited_and_a_read_only_file_stays_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let chmod = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let sibling = |database: &Database, suffix: &str| {
+        let mut name = database.0.clone().into_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+
+    // A new database, its WAL and its shared memory, under the usual 022 umask.
+    let fresh = Database::new();
+    let mut history = fresh.open();
+    history.commit(&[begin(1, b"export TOKEN=secret")]).unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        assert_eq!(
+            mode(&sibling(&fresh, suffix)),
+            0o600,
+            "new history.db{suffix}"
+        );
+    }
+    drop(history);
+
+    // Files an older daemon left world-readable are tightened by the next open.
+    let old = Database::new();
+    let history = old.open();
+    for suffix in ["", "-wal", "-shm"] {
+        chmod(&sibling(&old, suffix), 0o644);
+    }
+    let again = old.open();
+    for suffix in ["", "-wal", "-shm"] {
+        assert_eq!(
+            mode(&sibling(&old, suffix)),
+            0o600,
+            "old history.db{suffix}"
+        );
+    }
+    drop((history, again));
+
+    // Owner bits are never added: a read-only file stays read-only.
+    chmod(&old.0, 0o444);
+    let _ = History::open(&old.0);
+    assert_eq!(mode(&old.0), 0o400);
+    chmod(&old.0, 0o600);
+
+    // A path that names a directory by mistake is not a history file: its mode stays.
+    let directory = old.0.parent().unwrap();
+    chmod(directory, 0o755);
+    assert!(History::open(directory).is_err());
+    assert_eq!(mode(directory), 0o755);
+}
+
+#[test]
+fn forgotten_text_is_in_no_page_of_the_database_or_its_wal() {
+    let database = Database::new();
+    let mut history = database.open();
+    history
+        .commit(&[
+            begin(1, b"export TOKEN=forgotten-words-xker"),
+            finish(2, 1, 0),
+            begin(3, b"ls"),
+            finish(4, 3, 0),
+        ])
+        .unwrap();
+    let id = history.command_runs().unwrap()[1].id;
+    history.forget(&[id]).unwrap();
+    for suffix in ["", "-wal"] {
+        let mut name = database.0.as_os_str().to_owned();
+        name.push(suffix);
+        let bytes = std::fs::read(&name).unwrap_or_default();
+        assert!(
+            !bytes.windows(17).any(|w| w == b"forgotten-words-x"),
+            "marker left in {suffix:?}"
+        );
+    }
+}
+
+#[test]
+fn negative_timestamp_is_named_not_an_overflow() {
+    let database = Database::new();
+    let mut history = database.open();
+    let mut early = begin(1, b"ls");
+    if let EventKind::Begin { started, .. } = &mut early.kind {
+        *started = -5;
+    }
+    let error = history.commit(&[early]).unwrap_err().to_string();
+    assert!(error.contains("negative timestamp"), "{error}");
+    let mut late = end(2, 1);
+    if let EventKind::End { finished, .. } = &mut late.kind {
+        *finished = -1;
+    }
+    let error = history.commit(&[late]).unwrap_err().to_string();
+    assert!(error.contains("negative timestamp"), "{error}");
+}
+
+/// Rows stamped ahead of the reader's clock (client clock ahead, NTP step back) are folded
+/// in at once and scored as if run now: `advance` used to skip them and then move past their
+/// ids, so they stayed out of Up/Down, completion and search until a restart.
+#[test]
+fn future_started_rows_reach_the_corpus_at_once() {
+    let database = Database::new();
+    let mut history = database.open();
+    history.commit(&[begin(1, b"git status")]).unwrap();
+    let reader = History::open_readonly(&database.0).unwrap();
+    let now = 100;
+    let mut corpus = reader.corpus(now).unwrap();
+    // Started at 105 s, 110 s and 150 s: all ahead of the reader's 100 s.
+    let at = |sequence: u64, command: &[u8], seconds: i64| {
+        let mut event = begin(sequence, command);
+        if let EventKind::Begin { started, .. } = &mut event.kind {
+            *started = seconds * 1000;
+        }
+        event
+    };
+    history
+        .commit(&[at(2, b"cargo test", 105), at(3, b"make lint", 110)])
+        .unwrap();
+    history.commit(&[at(4, b"cargo test", 150)]).unwrap();
+    assert!(reader.advance(&mut corpus, now).unwrap());
+    let texts = |corpus: &flazsh_history::Corpus| -> Vec<Vec<u8>> {
+        corpus.usage().iter().map(|u| u.text.to_vec()).collect()
+    };
+    assert_eq!(
+        texts(&corpus),
+        vec![
+            b"cargo test".to_vec(),
+            b"git status".to_vec(),
+            b"make lint".to_vec()
+        ]
+    );
+    for usage in corpus.usage() {
+        // Scored at age zero at most: never more than one full count per run.
+        assert!(
+            usage.short_count <= usage.occurrences as f64 + 1e-9,
+            "{usage:?}"
+        );
+    }
+    assert!(!reader.advance(&mut corpus, 200).unwrap(), "nothing new");
+    let full = reader.corpus(now).unwrap();
+    assert_eq!(texts(&full), texts(&corpus), "a restart sees the same rows");
 }

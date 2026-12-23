@@ -1,5 +1,6 @@
 # Mode FLAZSH_ENV_ENABLED: unset/auto (native, degrades to the legacy provider
-# when the daemon cannot serve ENV), 1 (strict native, fails closed), 0 (legacy).
+# when the daemon cannot serve ENV), 1 (strict native, fails closed: only a
+# plain cd, direnv or exit runs while the environment is unavailable), 0 (legacy).
 # No provider text is evaluated and no typing hook does I/O.
 # Runtime adapters must call _flazsh_env_precmd AFTER `flazsh prompt`.
 # Existing chpwd providers remain installed: asynchronous Enter protection does
@@ -12,7 +13,18 @@ typeset -g _FLAZSH_ENV_STATUS=stale _FLAZSH_ENV_ERROR=
 _flazsh_env_precmd() { flazsh env-prepare; return 0 }
 _flazsh_env_chpwd() { (( ++_FLAZSH_ENV_EPOCH )); flazsh env-cancel; flazsh env-prepare; return 0 }
 _flazsh_env_message() {
-  zle -M "flazsh environment: ${_FLAZSH_ENV_ERROR:-waiting; Enter is held, Ctrl-C cancels}"
+  local text=$_FLAZSH_ENV_ERROR
+  (( ${_FLAZSH_CONNECTED:-0} )) || text='daemon not running; commands are held until it is back (cd, direnv, exit still run)'
+  zle -M "flazsh environment: ${text:-waiting; Enter is held, Ctrl-C cancels}"
+}
+# Strict mode's way out of a directory whose environment cannot be built: one
+# plain cd, direnv or exit command. Nothing compound and no expansion, so no
+# other command can ride along without the environment it was held for.
+_flazsh_env_escape() {
+  local unsafe=$'\n;&|`$()<>{}=!'
+  [[ $BUFFER != *[$unsafe]* ]] || return 1
+  local -a words=( ${(z)BUFFER} )
+  [[ $words[1] == (cd|pushd|popd|direnv|exit) ]]
 }
 # Auto mode only. The legacy provider was never removed from chpwd; restoring it
 # here returns precmd and Enter handling to the proven synchronous behaviour.
@@ -52,6 +64,9 @@ _flazsh_env_accept() {
     zle _flazsh_env_original_accept
   elif [[ $_FLAZSH_ENV_STATUS == failed ]] && _flazsh_env_degrade failed; then
     zle accept-line
+  elif { [[ $_FLAZSH_ENV_STATUS == failed ]] || (( ! ${_FLAZSH_CONNECTED:-0} )) } && _flazsh_env_escape; then
+    flazsh env-cancel
+    zle _flazsh_env_original_accept
   else
     _flazsh_env_message
   fi

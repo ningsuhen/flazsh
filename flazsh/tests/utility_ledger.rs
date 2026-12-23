@@ -1,4 +1,6 @@
 //! Real zsh ledger with a count-only mocked native transport; no daemon or home IO.
+mod support;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -28,7 +30,7 @@ fn run(body: &str) -> Result {
         .parent()
         .unwrap()
         .to_owned();
-    let directory = root.join(".tmp").join(format!(
+    let directory = support::scratch_root().join(format!(
         "utility-ledger-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
@@ -386,7 +388,9 @@ mod native {
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
+            // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
             assert_eq!(
+                // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
                 unsafe {
                     libc::openpty(
                         &mut master,
@@ -399,11 +403,14 @@ mod native {
                 0
             );
             for fd in [master, slave] {
+                // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
                 assert_eq!(
+                    // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
                     unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
                     0
                 );
             }
+            // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
             let slave = unsafe { File::from_raw_fd(slave) };
             let mut command = Command::new("/bin/zsh");
             command
@@ -417,6 +424,7 @@ mod native {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave));
+            // SAFETY: the pre_exec closure calls only async-signal-safe functions (setsid, ioctl) and allocates nothing.
             unsafe {
                 command.pre_exec(|| {
                     if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0
@@ -426,8 +434,10 @@ mod native {
                     Ok(())
                 });
             }
+            // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
             Self {
                 process: Process(command.spawn().unwrap()),
+                // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
                 master: unsafe { File::from_raw_fd(master) },
                 output: Vec::new(),
             }
@@ -441,6 +451,7 @@ mod native {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: the pointer is to one live, initialised pollfd and nfds is 1.
             if unsafe { libc::poll(&mut poll, 1, 10) } > 0 {
                 let mut bytes = [0; 8192];
                 if let Ok(count) = self.master.read(&mut bytes) {
@@ -464,14 +475,29 @@ mod native {
             let path = directory.join("snapshot");
             let _ = fs::remove_file(&path);
             self.send(&[2]);
-            self.wait("ledger snapshot", |_| path.exists());
-            let text = fs::read_to_string(path).unwrap();
-            let mut fields = text.split('\0');
+            // The redirect creates the file before it holds anything.
+            let mut text = String::new();
+            self.wait("ledger snapshot", |_| {
+                text = fs::read_to_string(&path).unwrap_or_default();
+                text.ends_with('\n')
+            });
+            let mut fields = text.trim_end().split('\0');
             (
                 fields.next().unwrap().to_owned(),
                 fields.next().unwrap().to_owned(),
                 fields.next().unwrap().parse().unwrap(),
             )
+        }
+    }
+    impl super::support::Terminal for Shell {
+        fn keys(&mut self, bytes: &[u8]) {
+            self.send(bytes);
+        }
+        fn seen(&self) -> &[u8] {
+            &self.output
+        }
+        fn read_more(&mut self) {
+            self.read();
         }
     }
     fn metrics(reader: &Service) -> Metrics {
@@ -493,9 +519,8 @@ mod native {
             .parent()
             .unwrap()
             .to_owned();
-        let directory = root
-            .join(".tmp")
-            .join(format!("native-ledger-{}", std::process::id()));
+        let directory =
+            super::support::scratch_root().join(format!("native-ledger-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         let database = directory.join("fixture.db");
         let mut history = History::open(&database).unwrap();
@@ -529,6 +554,7 @@ mod native {
         }
         history.commit(&events).unwrap();
         drop(history);
+        // SAFETY: getuid has no preconditions and cannot fail.
         let socket = directory.join(format!("flazsh-{}.sock", unsafe { libc::getuid() }));
         let daemon = Process(
             Command::new(env!("CARGO_BIN_EXE_flazsh"))
@@ -542,11 +568,7 @@ mod native {
                 .spawn()
                 .unwrap(),
         );
-        let end = Instant::now() + Duration::from_secs(5);
-        while !socket.exists() {
-            assert!(Instant::now() < end);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        super::support::wait_for_listener(&socket, Duration::from_secs(5));
         let (reader, ready) = Service::start(&database, Mode::ReadOnly).unwrap();
         ready.blocking_recv().unwrap().unwrap();
         let init = directory.join("init.zsh");
@@ -557,7 +579,7 @@ source {}
 FLAZSH_HISTORY_ENABLED=1;source {};source {}
 _ledger_prompt() {{ flazsh prompt 0 }}
 precmd_functions=(_flazsh_history_precmd _ledger_prompt _flazsh_utility_cancel)
-_ledger_snapshot() {{ printf '%s\0%s\0%s' "$BUFFER" "$POSTDISPLAY" "$_FLAZSH_UL_COUNT" >| snapshot; }}
+_ledger_snapshot() {{ printf '%s\0%s\0%s\n' "$BUFFER" "$POSTDISPLAY" "$_FLAZSH_UL_COUNT" >| snapshot; }}
 zle -N _ledger_snapshot;bindkey '^B' _ledger_snapshot
 print -r -- NATIVE_LEDGER_READY
 "#,quote(&root.join("flazsh-module")),quote(&root.join("flazsh-module/suggestions.zsh")),quote(&root.join("flazsh-module/history-events.zsh")),quote(&root.join("flazsh-module/utility.zsh")))).unwrap();
@@ -613,7 +635,12 @@ print -r -- NATIVE_LEDGER_READY
         shell.wait("cancel accepted buffer", |s| {
             s.snapshot(&directory).0 == text
         });
-        shell.send(&[3]);
+        // The accept is still being reported, so replies can be arriving.
+        super::support::interrupt_line(&mut shell);
+        assert!(
+            shell.snapshot(&directory).0.is_empty(),
+            "Ctrl-C left the line"
+        );
         shell.wait("cancelled episode", |_| {
             metrics(&reader).cancelled_episodes == 1
         });

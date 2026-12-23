@@ -197,11 +197,18 @@ impl Index {
     }
 }
 
-pub fn jump<'a>(directories: &'a [Directory], query: &[u8], now: i64) -> Option<&'a [u8]> {
-    directories
+/// The best-ranked directory matching `query` that `exists` accepts: a removed worktree or
+/// a path imported from another host is skipped for the next match, not returned to fail `cd`.
+pub fn jump<'a>(
+    directories: &'a [Directory],
+    query: &[u8],
+    now: i64,
+    exists: impl Fn(&[u8]) -> bool,
+) -> Option<&'a [u8]> {
+    let mut candidates: Vec<_> = directories
         .iter()
         .filter(|directory| subsequence(query, &directory.path))
-        .max_by_key(|directory| {
+        .map(|directory| {
             let age = now.saturating_sub(directory.last_seen).max(0);
             // Frecency with broad age buckets; stable tie-break by last visit and path.
             let multiplier = if age < 3600 {
@@ -214,10 +221,15 @@ pub fn jump<'a>(directories: &'a [Directory], query: &[u8], now: i64) -> Option<
             (
                 directory.visits.saturating_mul(multiplier),
                 directory.last_seen,
-                &directory.path,
+                directory.path.as_slice(),
             )
         })
-        .map(|directory| directory.path.as_slice())
+        .collect();
+    candidates.sort_unstable_by(|left, right| right.cmp(left));
+    candidates
+        .into_iter()
+        .map(|(_, _, path)| path)
+        .find(|path| exists(path))
 }
 
 fn mask(bytes: &[u8]) -> [u64; 4] {
@@ -236,4 +248,33 @@ fn subsequence(query: &[u8], text: &[u8]) -> bool {
         }
     }
     position == query.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{jump, Directory};
+
+    #[test]
+    fn jump_skips_missing_directories_for_the_next_match() {
+        let directory = |path: &[u8], visits| Directory {
+            path: path.to_vec(),
+            visits,
+            last_seen: 0,
+        };
+        let directories = [
+            directory(b"/w/gonedir-xyz", 2),
+            directory(b"/w/keepdir-xyz", 1),
+        ];
+        let all = |_: &[u8]| true;
+        assert_eq!(
+            jump(&directories, b"xyz", 0, all),
+            Some(&b"/w/gonedir-xyz"[..])
+        );
+        let kept = |path: &[u8]| path != b"/w/gonedir-xyz";
+        assert_eq!(
+            jump(&directories, b"xyz", 0, kept),
+            Some(&b"/w/keepdir-xyz"[..])
+        );
+        assert_eq!(jump(&directories, b"xyz", 0, |_| false), None);
+    }
 }

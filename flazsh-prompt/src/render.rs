@@ -121,12 +121,92 @@ pub fn render(
     direnv_active: bool,
     facts: DirectoryFacts,
 ) -> (String, String) {
-    let left = render_left(req, hostname, load_1m, load_level, git, facts);
-    if visible_width(&left).saturating_add(4) >= usize::from(req.term_width) {
-        return (compact(req), String::new());
+    let fits = |left: &str| visible_width(left).saturating_add(4) < usize::from(req.term_width);
+    let left = render_left(req, hostname, load_1m, load_level, git, facts, Plan::FULL);
+    if fits(&left) {
+        return (left, render_right(req, direnv_active));
     }
-    let right = render_right(req, direnv_active);
-    (left, right)
+    // Shrink step by step; each step keeps what the one before it kept, less one thing.
+    // Once the left has shrunk, the right prompt is only a failure's status, when it fits.
+    for plan in Plan::SHRINKING {
+        let left = render_left(req, hostname, load_1m, load_level, git, facts, plan);
+        if fits(&left) {
+            let status = failure_status(req);
+            let room =
+                visible_width(&left) + visible_width(&status) + 4 < usize::from(req.term_width);
+            return (left, if room { status } else { String::new() });
+        }
+    }
+    (compact(req), String::new())
+}
+
+/// The right prompt of a shrunk left prompt: `✘ code` after a failure, else nothing.
+fn failure_status(req: &Request) -> String {
+    if req.exit_code == 0 {
+        return String::new();
+    }
+    let mut b = RightBuilder::new();
+    b.segment(1, 3, &format!("\u{2718} {}", req.exit_code)); // ✘ code
+    b.finish()
+}
+
+/// How the directory reads in the left prompt.
+#[derive(Clone, Copy)]
+enum Directory {
+    /// As it always was: the whole path, or `~/…/parent/last` past 80 columns.
+    Full,
+    /// Every middle component cut to its first character (two after a dot).
+    Short,
+    /// The last component only.
+    Last,
+}
+
+/// What the left prompt keeps. A prompt that does not fit is rebuilt with the next plan.
+#[derive(Clone, Copy)]
+struct Plan {
+    directory: Directory,
+    load: bool,
+    host: bool,
+    /// Longest branch text in columns, with its `…`.
+    branch: Option<usize>,
+}
+
+impl Plan {
+    const FULL: Self = Self {
+        directory: Directory::Full,
+        load: true,
+        host: true,
+        branch: None,
+    };
+    const SHRINKING: [Self; 5] = [
+        Self {
+            directory: Directory::Short,
+            ..Self::FULL
+        },
+        Self {
+            directory: Directory::Short,
+            load: false,
+            ..Self::FULL
+        },
+        Self {
+            directory: Directory::Short,
+            load: false,
+            host: false,
+            branch: None,
+        },
+        Self {
+            directory: Directory::Short,
+            load: false,
+            host: false,
+            branch: Some(16),
+        },
+        Self {
+            directory: Directory::Last,
+            load: false,
+            host: false,
+            branch: Some(16),
+        },
+    ];
 }
 
 fn render_left(
@@ -136,25 +216,34 @@ fn render_left(
     load_level: LoadLevel,
     git: Option<&GitInfo>,
     facts: DirectoryFacts,
+    plan: Plan,
 ) -> String {
     let mut b = LeftBuilder::new();
 
     // 1. Host (light scheme: bg=7 white, fg=3 yellow)
-    b.segment(7, 3, hostname);
+    if plan.host {
+        b.segment(7, 3, hostname);
+    }
 
     // 2. Load
-    let (load_bg, load_fg) = match load_level {
-        LoadLevel::Normal => (2, 0),   // green bg, black fg
-        LoadLevel::Warning => (3, 0),  // yellow bg, black fg
-        LoadLevel::Critical => (1, 0), // red bg, black fg
-    };
-    b.segment(load_bg, load_fg, &format!("{load_1m:.2}"));
+    if plan.load {
+        let (load_bg, load_fg) = match load_level {
+            LoadLevel::Normal => (2, 0),   // green bg, black fg
+            LoadLevel::Warning => (3, 0),  // yellow bg, black fg
+            LoadLevel::Critical => (1, 0), // red bg, black fg
+        };
+        b.segment(load_bg, load_fg, &format!("{load_1m:.2}"));
+    }
 
     // 3. OS icon
     b.segment(7, 232, "\u{F179}"); // Apple icon
 
     // 4. Directory
-    let dir = shorten_path(&req.pwd, 80);
+    let dir = match plan.directory {
+        Directory::Full => shorten_path(&req.pwd, 80),
+        Directory::Short => short_path(&req.pwd),
+        Directory::Last => last_component(&req.pwd),
+    };
     b.segment(4, 254, &dir);
 
     // 5. VCS (git)
@@ -164,7 +253,7 @@ fn render_left(
         } else {
             2 // green
         };
-        let vcs_text = format_git(g);
+        let vcs_text = format_git(g, plan.branch);
         b.segment(bg, 7, &vcs_text); // p10k light: fg=_p9k_color1=7
     }
 
@@ -226,13 +315,25 @@ fn render_right(req: &Request, direnv_active: bool) -> String {
     b.finish()
 }
 
-fn format_git(g: &GitInfo) -> String {
+fn format_git(g: &GitInfo, cap: Option<usize>) -> String {
     let mut s = String::with_capacity(64);
     s.push_str(BRANCH_ICON);
     s.push(' ');
 
+    if let Some(cap) = cap.filter(|cap| UnicodeWidthStr::width(g.branch.as_str()) > *cap) {
+        // Cut to `cap` columns, the `…` included.
+        let mut width = 0;
+        for character in g.branch.chars() {
+            let next = character.width().unwrap_or(0);
+            if width + next > cap - 1 {
+                break;
+            }
+            s.push(character);
+            width += next;
+        }
+        s.push('\u{2026}');
     // Branch name (truncate at 30 chars)
-    if UnicodeWidthStr::width(g.branch.as_str()) > 30 {
+    } else if UnicodeWidthStr::width(g.branch.as_str()) > 30 {
         let mut width = 0;
         for character in g.branch.chars() {
             let next = character.width().unwrap_or(0);
@@ -286,10 +387,10 @@ fn format_duration(secs: f32) -> String {
     }
 }
 
-/// Shorten path: replace $HOME with ~, truncate middle directories
-fn shorten_path(path: &str, max_len: usize) -> String {
+/// The path as shown: `$HOME` is `~`.
+fn display_path(path: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
-    let display = if !home.is_empty()
+    if !home.is_empty()
         && (path == home
             || path
                 .strip_prefix(&home)
@@ -298,7 +399,45 @@ fn shorten_path(path: &str, max_len: usize) -> String {
         format!("~{}", &path[home.len()..])
     } else {
         path.to_string()
-    };
+    }
+}
+
+/// p10k style: every middle component cut to its first character (two when it starts
+/// with a dot), the first (`~` or the root) and the last kept whole.
+fn short_path(path: &str) -> String {
+    let display = display_path(path);
+    let parts: Vec<&str> = display.split('/').collect();
+    if parts.len() <= 2 {
+        return display;
+    }
+    let last = parts.len() - 1;
+    let mut short = String::with_capacity(display.len());
+    for (at, part) in parts.iter().enumerate() {
+        if at > 0 {
+            short.push('/');
+        }
+        if at == 0 || at == last {
+            short.push_str(part);
+        } else {
+            let keep = if part.starts_with('.') { 2 } else { 1 };
+            short.extend(part.chars().take(keep));
+        }
+    }
+    short
+}
+
+/// The last component only; `~` and `/` stay as they are.
+fn last_component(path: &str) -> String {
+    let display = display_path(path);
+    match display.rsplit('/').next() {
+        Some(last) if !last.is_empty() => last.to_owned(),
+        _ => display,
+    }
+}
+
+/// Shorten path: replace $HOME with ~, truncate middle directories
+fn shorten_path(path: &str, max_len: usize) -> String {
+    let display = display_path(path);
 
     if UnicodeWidthStr::width(display.as_str()) <= max_len {
         return truncate_end(&display, max_len);

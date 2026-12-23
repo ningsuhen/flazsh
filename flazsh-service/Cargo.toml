@@ -11,8 +11,13 @@ readme = "README.md"
 description = "Bounded asynchronous daemon history service"
 
 [dependencies]
-flazsh-history = { path = "../flazsh-history", version = "0.1.0" }
+flazsh-history = { path = "../flazsh-history", version = "0.2.2" }
+flazsh-metrics = { path = "../flazsh-metrics", version = "0.2.2" }
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
 tokio = { version = "1", features = ["sync"] }
 thiserror.workspace = true
+sha2 = "0.10"
 libc.workspace = true
+
+[lints]
+workspace = true

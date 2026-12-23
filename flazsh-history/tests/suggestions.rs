@@ -14,6 +14,7 @@ fn usage(id: i64, text: &str, count: u64) -> Usage {
         long_count: count as f64,
         last_seen: 100,
         origin: Origin::Unknown,
+        not_found: 0,
     }
 }
 

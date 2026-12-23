@@ -75,7 +75,8 @@ impl Snapshot<'_> {
             .extend_from_slice(&metadata.permissions().mode().to_be_bytes());
         if metadata.file_type().is_symlink() {
             self.bytes.push(b'l');
-            let target = fs::read_link(path).map_err(|_| "dependency symlink unavailable")?;
+            let target =
+                fs::read_link(path).map_err(|e| format!("dependency symlink unavailable: {e}"))?;
             field(&mut self.bytes, target.as_os_str().as_bytes());
             let target = if target.is_absolute() {
                 target
@@ -90,13 +91,15 @@ impl Snapshot<'_> {
                 return Err("dependency symlink directory cycle".into());
             }
             let mut children = Vec::new();
-            for entry in fs::read_dir(path).map_err(|_| "dependency directory unavailable")? {
+            for entry in
+                fs::read_dir(path).map_err(|e| format!("dependency directory unavailable: {e}"))?
+            {
                 if children.len() >= MAX_ENTRIES.saturating_sub(self.entries) {
                     return Err("dependency snapshot budget exceeded".into());
                 }
                 children.push(
                     entry
-                        .map_err(|_| "dependency directory unavailable")?
+                        .map_err(|e| format!("dependency directory unavailable: {e}"))?
                         .path(),
                 );
             }
@@ -114,10 +117,10 @@ impl Snapshot<'_> {
             }
             let mut content = Vec::new();
             File::open(path)
-                .map_err(|_| "dependency file unavailable")?
+                .map_err(|e| format!("dependency file unavailable: {e}"))?
                 .take(remaining as u64 + 1)
                 .read_to_end(&mut content)
-                .map_err(|_| "dependency file unavailable")?;
+                .map_err(|e| format!("dependency file unavailable: {e}"))?;
             if content.len() > remaining {
                 return Err("dependency snapshot budget exceeded".into());
             }
@@ -144,16 +147,17 @@ impl Contract {
             Err(_) => return Err("dependency contract unavailable".into()),
         }
         if !fs::metadata(&sidecar)
-            .map_err(|_| "dependency contract unavailable")?
+            .map_err(|e| format!("dependency contract unavailable: {e}"))?
             .is_file()
         {
             return Err("dependency contract must be a regular file".into());
         }
-        let file = File::open(&sidecar).map_err(|_| "dependency contract unavailable")?;
+        let file =
+            File::open(&sidecar).map_err(|e| format!("dependency contract unavailable: {e}"))?;
         let mut text = String::new();
         file.take(MAX_MANIFEST + 1)
             .read_to_string(&mut text)
-            .map_err(|_| "invalid dependency contract")?;
+            .map_err(|e| format!("invalid dependency contract: {e}"))?;
         if text.len() as u64 > MAX_MANIFEST {
             return Err("dependency contract budget exceeded".into());
         }
@@ -247,12 +251,21 @@ impl Contract {
     }
 
     pub fn verify(generation: &Path) -> Result<()> {
+        if !generation.is_dir() {
+            return Err(format!("no generation at {}", generation.display()).into());
+        }
         let mut bytes = Vec::new();
         File::open(generation.join("dependencies.manifest"))
-            .map_err(|_| "generation has no readable dependency contract")?
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => "generation was built without a .dependencies \
+                    sidecar; write one with `flazsh-build deps CONFIG > CONFIG.dependencies` \
+                    and rebuild"
+                    .to_string(),
+                _ => format!("generation has no readable dependency contract: {e}"),
+            })?
             .take(MAX_MANIFEST + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| "dependency manifest unavailable")?;
+            .map_err(|e| format!("dependency manifest unavailable: {e}"))?;
         if bytes.len() as u64 > MAX_MANIFEST || !bytes.starts_with(MAGIC) {
             return Err("invalid dependency manifest".into());
         }
@@ -268,7 +281,7 @@ impl Contract {
             Ok(value)
         }
         let digest = std::str::from_utf8(take(&mut rest)?)
-            .map_err(|_| "invalid dependency digest")?
+            .map_err(|e| format!("invalid dependency digest: {e}"))?
             .to_owned();
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid dependency digest".into());

@@ -1,31 +1,85 @@
 //! flazsh-ctl — query/admin CLI. Connects to the daemon socket and sends ops.
 //!
 //! Usage:
+//!
+//! ```text
 //!   flazsh-ctl hello                 # connect + HELLO, print WELCOME
 //!   flazsh-ctl ping [nonce]          # HELLO + PING, print RTT
 //!   flazsh-ctl send <OP> [field...]  # send an arbitrary op, print the reply
 //!   flazsh-ctl jump <term...>        # exact destination followed by NUL
+//!   flazsh-ctl complete <prefix...>  # history completions, each followed by NUL
+//!   flazsh-ctl recent [prefix...]    # Up/Down history: newest first across sessions, NUL-terminated
 //!   flazsh-ctl path                  # print the socket path
+//!   flazsh-ctl metrics               # daemon metric snapshot
+//!   flazsh-ctl detail <history-id>   # the "Last run" card for one history row
+//!   flazsh-ctl history-picker [--query text] # the Ctrl+R picker
+//!   flazsh-ctl forget [query]        # pick commands in fzf; erase them from history
+//!   flazsh-ctl dashboard             # serve the analysis dashboard on a local port and open it
+//!   flazsh-ctl status-line [dir [pid]] # a tmux status-bar line from the daemon's STATUS op
+//!   flazsh-ctl --version             # print the version
+//! ```
+#![deny(missing_docs)]
 
+mod complete;
+mod dashboard;
+mod forget;
 mod history_picker;
 mod jump;
+mod status_line;
 
 use flazsh::framing::{encode, Frame, Parser};
 use flazsh::transport::socket_path;
 use std::collections::VecDeque;
+use std::io::IsTerminal;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 const MAX_FRAME: usize = 64 * 1024;
 
+const USAGE: &str = "usage: flazsh-ctl hello | ping [nonce] | metrics | detail <history-id> | jump <term...> | complete <prefix...> | recent [prefix...] | history-picker [--query text] | forget [query] | dashboard | status-line [dir [shell-pid]] | send <OP> [field...] | path | --version";
+
+/// A usage error: the one form every subcommand uses, on stderr, exit 2.
+fn usage(text: &str) -> ! {
+    eprintln!("usage: flazsh-ctl {text}");
+    std::process::exit(2);
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
+async fn main() {
+    // Rust ignores SIGPIPE, so `flazsh-ctl metrics | head` would panic in println!.
+    // SAFETY: restoring the default disposition for SIGPIPE has no memory-safety preconditions.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("help" | "--help" | "-h") => println!("{USAGE}"),
+        Some("--version" | "-V" | "version") => {
+            println!("flazsh-ctl {}", env!("CARGO_PKG_VERSION"))
+        }
+        _ => {
+            if let Err(error) = run(&args).await {
+                let text = format!("{error:#}");
+                // A subcommand's usage error keeps the one form `usage()` prints.
+                if text.starts_with("usage: ") {
+                    eprintln!("{text}");
+                    std::process::exit(2);
+                }
+                let name = args.first().map_or("", String::as_str);
+                eprintln!("flazsh-ctl {name}: {text}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+async fn run(args: &[String]) -> anyhow::Result<()> {
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
 
     match cmd {
         "jump" => {
+            if args.len() < 2 {
+                usage("jump <term...>");
+            }
             let result =
                 tokio::time::timeout(std::time::Duration::from_secs(2), jump::run(&args[1..]))
                     .await;
@@ -38,19 +92,56 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 Ok(Err(error)) => {
-                    eprintln!("flazsh jump: {error}");
+                    eprintln!("flazsh-ctl jump: {error}");
                     2
                 }
                 Err(_) => {
-                    eprintln!("flazsh jump: daemon timed out");
+                    eprintln!("flazsh-ctl jump: daemon timed out");
+                    2
+                }
+            };
+            std::process::exit(status);
+        }
+        "complete" | "recent" => {
+            let recent = args[0] == "recent";
+            if !recent && args.len() < 2 {
+                usage("complete <prefix...>");
+            }
+            let name = args[0].clone();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                complete::run(&args[1..], recent),
+            )
+            .await;
+            let status = match result {
+                Ok(Ok(found)) => i32::from(!found),
+                Ok(Err(error)) => {
+                    eprintln!("flazsh-ctl {name}: {error}");
+                    2
+                }
+                Err(_) => {
+                    eprintln!("flazsh-ctl {name}: daemon timed out");
                     2
                 }
             };
             std::process::exit(status);
         }
         "history-picker" => history_picker::run(&args[1..]).await?,
+        "forget" => std::process::exit(forget::run(&args[1..])?),
+        "dashboard" => dashboard::run(&args[1..]).await?,
         "path" => {
             println!("{}", socket_path().display());
+        }
+        "status-line" => {
+            if args.len() > 3 || args.get(2).is_some_and(|pid| pid.parse::<u32>().is_err()) {
+                usage("status-line [dir [shell-pid]]");
+            }
+            let dir = args.get(1).cloned().unwrap_or_else(|| {
+                std::env::current_dir()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            status_line::run(&dir, args.get(2).map(String::as_str)).await?;
         }
         "hello" => {
             let c = Client::connect().await?;
@@ -125,7 +216,8 @@ async fn main() -> anyhow::Result<()> {
             let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
             let detail = client.roundtrip("DETAIL", &refs).await?;
             anyhow::ensure!(detail.op == "DETAIL_RESULT", "unexpected detail response");
-            render_detail(&detail)?;
+            let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+            println!("{}", detail_text(&detail, color)?);
         }
         "send" => {
             let op = args
@@ -137,20 +229,19 @@ async fn main() -> anyhow::Result<()> {
             payload.extend(fields.iter().map(|s| s.as_bytes().to_vec()));
             let field_refs: Vec<&[u8]> = payload.iter().map(Vec::as_slice).collect();
             let resp = c.roundtrip(op, &field_refs).await?;
-            println!("op={} -> {} fields={:?}", resp.op, resp.op, resp.fields);
+            let texts: Vec<String> = resp.fields.iter().map(|field| safe_text(field)).collect();
+            println!("op={} fields={texts:?}", resp.op);
         }
         _ => {
-            eprintln!(
-                "flazsh-ctl: hello | ping [nonce] | metrics | jump <term...> | send <OP> [field...] | path"
-            );
-            std::process::exit(1);
+            eprintln!("{USAGE}");
+            std::process::exit(2);
         }
     }
     Ok(())
 }
 
 /// A connected client that has completed the HELLO handshake.
-struct Client {
+pub(crate) struct Client {
     stream: UnixStream,
     parser: Parser,
     reqid: u64,
@@ -160,11 +251,10 @@ struct Client {
 
 impl Client {
     /// Connect and perform the HELLO handshake.
-    async fn connect() -> anyhow::Result<Client> {
-        let path = std::env::var_os("FLAZSH_SOCKET")
-            .filter(|value| !value.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(socket_path);
+    pub(crate) async fn connect() -> anyhow::Result<Client> {
+        // The one override: `$FLAZSH_SOCKET`, else `$TMPDIR/flazsh-$UID.sock` — the same path
+        // `flazsh-ctl path` prints and the daemon binds.
+        let path = socket_path();
         let stream = UnixStream::connect(&path).await.map_err(|e| {
             anyhow::anyhow!("connect {}: {e} (is the daemon running?)", path.display())
         })?;
@@ -190,7 +280,7 @@ impl Client {
     }
 
     /// Send one request and read the next response frame.
-    async fn roundtrip(&mut self, op: &str, fields: &[&[u8]]) -> anyhow::Result<Frame> {
+    pub(crate) async fn roundtrip(&mut self, op: &str, fields: &[&[u8]]) -> anyhow::Result<Frame> {
         let reqid = self.reqid;
         self.reqid += 1;
         let mut out = Vec::new();
@@ -204,9 +294,15 @@ impl Client {
         let mut original_op = String::new();
         loop {
             if let Some(f) = self.incoming.pop_front() {
+                if f.op == "ERROR" {
+                    anyhow::bail!(
+                        "daemon refused {op}: {}",
+                        f.field_str(0).unwrap_or("no reason")
+                    );
+                }
                 anyhow::ensure!(
-                    f.reqid == reqid && f.op != "ERROR",
-                    "request rejected or mismatched response: {}",
+                    f.reqid == reqid,
+                    "mismatched response: {} for request {reqid}",
                     f.op
                 );
                 if f.op != "CHUNK" {
@@ -291,7 +387,8 @@ fn safe_text(bytes: &[u8]) -> String {
         })
         .collect()
 }
-fn render_detail(frame: &Frame) -> anyhow::Result<()> {
+/// The "Last run" card for a DETAIL_RESULT; ANSI styling only when `color`.
+fn detail_text(frame: &Frame, color: bool) -> anyhow::Result<String> {
     anyhow::ensure!(
         frame.field_str(4) == Some("1") && frame.fields.len() >= 13,
         "history occurrence unavailable"
@@ -301,11 +398,14 @@ fn render_detail(frame: &Frame) -> anyhow::Result<()> {
         .and_then(|value| value.parse::<libc::time_t>().ok());
     let time = timestamp
         .map(|timestamp| {
+            // SAFETY: zeroed `tm` is valid plain C data; `localtime_r` only writes to the out-param and `timestamp` is a live local.
             let mut tm: libc::tm = unsafe { std::mem::zeroed() };
             let mut buffer = [0u8; 64];
+            // SAFETY: `timestamp` and `tm` are live locals; `localtime_r` only writes `tm`.
             if unsafe { libc::localtime_r(&timestamp, &mut tm) }.is_null() {
                 return String::from("unknown");
             }
+            // SAFETY: `buffer` is a live writable array of the length passed; the format is a NUL-terminated C literal and `tm` was filled by `localtime_r`.
             let len = unsafe {
                 libc::strftime(
                     buffer.as_mut_ptr().cast(),
@@ -321,21 +421,38 @@ fn render_detail(frame: &Frame) -> anyhow::Result<()> {
         .field_str(7)
         .filter(|value| !value.is_empty())
         .unwrap_or("running");
-    let color = if status == "0" {
+    let status_color = if status == "0" {
         "32"
     } else if status == "running" {
         "33"
     } else {
         "31"
     };
-    println!("\x1b[1mLast run\x1b[0m\n\nTime:       {time}\nStatus:     \x1b[{color}m{status}\x1b[0m\nDuration:   {} sec\nSession:    {}\nHost:       {}\nDirectory:  {}\n\n\x1b[1mCommand\x1b[0m\n{}",
-        frame.field_str(8).unwrap_or("unknown"),frame.field_str(9).unwrap_or("unknown"),safe_text(&frame.fields[10]),safe_text(&frame.fields[11]),safe_text(&frame.fields[12]));
-    Ok(())
+    let paint = |code: &str, text: &str| {
+        if color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_owned()
+        }
+    };
+    Ok(format!(
+        "{}\n\nTime:       {time}\nStatus:     {}\nDuration:   {}\nSession:    {}\nHost:       {}\nDirectory:  {}\n\n{}\n{}",
+        paint("1", "Last run"),
+        paint(status_color, status),
+        frame
+            .field_str(8)
+            .map_or("unknown".into(), history_picker::duration),
+        frame.field_str(9).unwrap_or("unknown"),
+        safe_text(&frame.fields[10]),
+        safe_text(&frame.fields[11]),
+        paint("1", "Command"),
+        safe_text(&frame.fields[12])
+    ))
 }
 
 /// The standard F0–F3 request prefix (PROTOCOL.md): session_token,
 /// event_sequence, editor_generation, prompt_generation.
-fn prefix() -> Vec<Vec<u8>> {
+pub(crate) fn prefix() -> Vec<Vec<u8>> {
     vec![
         b"flazsh-ctl-token".to_vec(), // F0 session_token
         b"0".to_vec(),                // F1 event_sequence
@@ -384,5 +501,37 @@ mod transfer_tests {
         };
         let error = client.roundtrip("PING", &[]).await.unwrap_err();
         assert!(error.to_string().contains("interleaved chunked response"));
+    }
+
+    #[test]
+    fn detail_is_plain_without_color() {
+        let mut fields = prefix();
+        for value in [
+            "1",
+            "7",
+            "0",
+            "0",
+            "12",
+            "shell-one",
+            "test-host",
+            "/project",
+            "ls -la",
+        ] {
+            fields.push(value.as_bytes().to_vec());
+        }
+        let frame = Frame {
+            reqid: 1,
+            op: "DETAIL_RESULT".into(),
+            fields,
+        };
+        let plain = detail_text(&frame, false).unwrap();
+        assert!(!plain.contains('\x1b'), "{plain:?}");
+        assert!(
+            plain.contains("Status:     0") && plain.ends_with("Command\nls -la"),
+            "{plain}"
+        );
+        assert!(detail_text(&frame, true)
+            .unwrap()
+            .contains("\x1b[32m0\x1b[0m"));
     }
 }

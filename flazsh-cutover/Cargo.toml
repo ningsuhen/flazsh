@@ -12,3 +12,6 @@ anyhow = { workspace = true }
 [[bin]]
 name = "flazsh-cutover"
 path = "src/main.rs"
+
+[lints]
+workspace = true

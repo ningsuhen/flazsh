@@ -1,14 +1,18 @@
 //! Editor hardening regressions through a real PTY, temp daemon, temp socket and temp HOME.
 //! Asserts through BUFFER/POSTDISPLAY/CURSOR dumped by a widget bound to ^X^B.
 //! Run: `cargo build -p flazsh-ctl && cargo test -p flazsh --test hardening_editor -- --ignored --test-threads=1`
+//! CI runs the ghost and Tab tests on Linux (hot-path-forks job) and on macOS (macos-smoke.yml).
+//! Fixture commands are aliased because a ghost needs a command the shell knows.
 //! (needs flazsh-module/flazsh.so; picker tests need target/debug/flazsh-ctl and skip loudly without it).
+mod support;
+
 use flazsh_history::{Event, EventKind, History};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{net::UnixStream, process::CommandExt},
+        unix::process::CommandExt,
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -45,7 +49,9 @@ impl Shell {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
         assert_eq!(
+            // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -58,11 +64,14 @@ impl Shell {
             0
         );
         for fd in [master, slave] {
+            // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
             assert_eq!(
+                // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
                 unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
                 0
             );
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         let slave = unsafe { File::from_raw_fd(slave) };
         let mut command = Command::new("/bin/zsh");
         command
@@ -75,6 +84,7 @@ impl Shell {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave));
+        // SAFETY: the pre_exec closure calls only async-signal-safe functions (setsid, ioctl) and allocates nothing.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
@@ -83,8 +93,10 @@ impl Shell {
                 Ok(())
             });
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         Self {
             child: command.spawn().unwrap(),
+            // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
             master: Some(unsafe { File::from_raw_fd(master) }),
             output: Vec::new(),
         }
@@ -99,6 +111,7 @@ impl Shell {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: the pointer is to one live, initialised pollfd and nfds is 1.
         if unsafe { libc::poll(&mut poll, 1, 10) } > 0 {
             let mut buffer = [0u8; 8192];
             if let Ok(count) = self.master.as_mut().unwrap().read(&mut buffer) {
@@ -252,6 +265,7 @@ impl Env {
         let sock_dir = std::env::temp_dir().join(format!("fh-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&sock_dir);
         fs::create_dir_all(&sock_dir).unwrap();
+        // SAFETY: getuid has no preconditions and cannot fail.
         let socket = sock_dir.join(format!("flazsh-{}.sock", unsafe { libc::getuid() }));
         Self {
             sock_dir,
@@ -269,6 +283,8 @@ impl Env {
             Command::new(env!("CARGO_BIN_EXE_flazsh"))
                 .env("TMPDIR", &self.sock_dir)
                 .env("FLAZSH_LOCK", self.sock_dir.join("daemon.lock"))
+                // Pinned, so an inherited FLAZSH_SOCKET never points this daemon at a live one.
+                .env("FLAZSH_SOCKET", &self.socket)
                 .env("FLAZSH_HISTORY_DB", &self.db)
                 .env("FLAZSH_HISTORY_MODE", "read-only")
                 .stdout(Stdio::null())
@@ -276,11 +292,7 @@ impl Env {
                 .spawn()
                 .unwrap(),
         );
-        let deadline = Instant::now() + LONG;
-        while UnixStream::connect(&self.socket).is_err() {
-            assert!(Instant::now() < deadline, "daemon socket never accepted");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        support::wait_for_listener(&self.socket, LONG);
         daemon
     }
     /// Shell with native module, suggestions, history picker and a capture widget.
@@ -350,7 +362,7 @@ fn autosuggestion_lifecycle_edit_accept_enter() {
     let env = Env::new("suggest");
     seed(&env.db, &suggestion_rows(&env));
     let _daemon = env.daemon();
-    let mut shell = env.shell(false, "");
+    let mut shell = env.shell(false, "alias hardalpha=true hardbeta=true\n");
     shell.send(b"hardal");
     let view = shell.settle(&env.dir, "ghost appears", |v| {
         v.0 == "hardal" && !v.1.is_empty()
@@ -391,6 +403,17 @@ fn autosuggestion_lifecycle_edit_accept_enter() {
     shell.settle(&env.dir, "End accepted", |v| {
         v.0 == "hardbeta : ran" && v.1.is_empty()
     });
+    // Application cursor mode (smkx) sends Right as ^[OC; it accepts too.
+    shell.send(&[0x15]);
+    shell.send(b"hardb");
+    shell.settle(&env.dir, "app-mode ghost", |v| {
+        v.0 == "hardb" && v.1 == "eta : ran"
+    });
+    shell.send(b"\x1bOC");
+    let view = shell.settle(&env.dir, "app-mode accepted", |v| {
+        v.0 == "hardbeta : ran" && v.1.is_empty()
+    });
+    assert!(view.2 == view.0.chars().count(), "{view:?}");
     // Enter executes (a harmless `:` command) and the next prompt is empty.
     shell.output.clear();
     shell.send(b"\r");
@@ -401,11 +424,52 @@ fn autosuggestion_lifecycle_edit_accept_enter() {
 
 #[test]
 #[ignore = "requires built native zsh module; run after make -C flazsh-module"]
+fn tab_menu_opens_and_tab_and_shift_tab_move_through_it() {
+    let env = Env::new("tabmenu");
+    // A history row makes a ghost visible while Tab is pressed: Tab must still complete.
+    seed(
+        &env.db,
+        &[Row {
+            session: "s1",
+            command: "ls aa1 tail",
+            directory: env.dirstr(),
+        }],
+    );
+    for name in ["aa1", "aa2", "aa3"] {
+        fs::write(env.dir.join(name), b"").unwrap();
+    }
+    let _daemon = env.daemon();
+    let dump = env.dir.join("zcompdump");
+    let extra = format!(
+        "autoload -Uz compinit && compinit -u -d {}\nsetopt menu_complete\nbindkey '^[[Z' reverse-menu-complete\nzstyle ':completion:*' menu select\nzstyle ':completion:*' list-colors ''\n",
+        quote(&dump)
+    );
+    let mut shell = env.shell(false, &extra);
+    // Each step starts on a fresh line: the capture key leaves the menu.
+    let step = |shell: &mut Shell, keys: &[u8], want: &str| {
+        shell.send(&[0x15]);
+        shell.send(b"ls aa");
+        shell.settle(&env.dir, "typed prefix", |v| v.0 == "ls aa");
+        shell.send(keys);
+        // One capture only: a second ^X^B would itself move the menu.
+        let view = shell.capture(&env.dir);
+        assert_eq!(view.0, want, "after {keys:?}: {view:?}");
+        assert_eq!(view.2, want.len(), "cursor after {keys:?}: {view:?}");
+    };
+    step(&mut shell, b"\t", "ls aa1 ");
+    step(&mut shell, b"\t\t", "ls aa2 ");
+    step(&mut shell, b"\t\t\t", "ls aa3 ");
+    step(&mut shell, b"\t\t\x1b[Z", "ls aa1 ");
+    step(&mut shell, b"\x1b[Z", "ls aa3 ");
+}
+
+#[test]
+#[ignore = "requires built native zsh module; run after make -C flazsh-module"]
 fn autosuggestion_survives_daemon_restart_and_never_stale() {
     let env = Env::new("restart");
     seed(&env.db, &suggestion_rows(&env));
     let daemon = env.daemon();
-    let mut shell = env.shell(false, "");
+    let mut shell = env.shell(false, "alias hardalpha=true hardbeta=true\n");
     shell.send(b"hardal");
     shell.settle(&env.dir, "ghost before restart", |v| {
         v.0 == "hardal" && !v.1.is_empty()
@@ -680,10 +744,13 @@ fn terminal_resize_keeps_buffer_and_cursor() {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: fd is a live pty master and the pointer is to an initialised winsize that outlives the call.
         assert_eq!(
+            // SAFETY: fd is a live pty master and the pointer is to an initialised winsize that outlives the call.
             unsafe { libc::ioctl(fd, libc::TIOCSWINSZ as libc::c_ulong, &size) },
             0
         );
+        // SAFETY: kill takes plain integers; the pid is a process this test spawned.
         unsafe { libc::kill(pid, libc::SIGWINCH) };
         let after = shell.capture(&env.dir);
         assert_eq!(
@@ -696,4 +763,34 @@ fn terminal_resize_keeps_buffer_and_cursor() {
     shell.settle(&env.dir, "responsive", |v| {
         v.2 == before.2 + 1 && v.0.contains("Q")
     });
+}
+
+/// zle does not look at an interrupt that lands while a watch handler runs until a key arrives, and
+/// that key is lost with the line. The module's handler must give the line up by itself.
+#[test]
+#[ignore = "requires built native zsh module; run after make -C flazsh-module"]
+fn ctrl_c_during_a_reply_handler_gives_up_the_line_at_once() {
+    let env = Env::new("held-interrupt");
+    let _daemon = env.daemon();
+    // A fifo fires the module's own reply handler, so ^C can be sent while its widget is running.
+    let extra = r#"mkfifo gate; exec {gate}<>gate; zmodload zsh/zselect
+_slow_apply() { if zselect -t 0 -r $gate; then local line; read -u $gate line; print -r -- in >| entered; zselect -t 500; else _flazsh_fd_apply; fi }
+zle -N _flazsh_fd_apply _slow_apply; zle -F $gate _flazsh_fd
+_count_prompt() { print -r -- p >> prompts }; precmd_functions+=(_count_prompt)"#;
+    let mut shell = env.shell(false, extra);
+    let prompts = || {
+        fs::read_to_string(env.dir.join("prompts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    shell.send(b"abc");
+    shell.settle(&env.dir, "typed", |v| v.0 == "abc");
+    let before = prompts();
+    fs::write(env.dir.join("gate"), "go\n").unwrap();
+    shell.wait_for("the handler to start", |_| env.dir.join("entered").exists());
+    shell.send(&[3]);
+    shell.wait_for("a new prompt with no further key", |_| prompts() > before);
+    shell.send(b"x");
+    shell.settle(&env.dir, "the next key kept", |v| v.0 == "x");
 }

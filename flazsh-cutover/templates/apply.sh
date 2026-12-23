@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install the candidate as .zshrc, keeping the old config as .zshrc.pre-flazsh
-# beside it. Without FLAZSH_CUTOVER_CONFIRM=yes it only prints what it would do.
+# beside it. A live candidate with hand edits is saved by backup.sh first. Without FLAZSH_CUTOVER_CONFIRM=yes it only prints what it would do.
 set -eu
 O="@OUT@"
 Z="@ZDOT@"

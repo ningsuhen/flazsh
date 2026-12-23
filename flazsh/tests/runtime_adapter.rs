@@ -1,4 +1,6 @@
 //! Fresh compiled-profile runtime acceptance; opt-in, isolated controlling PTY.
+mod support;
+
 use flazsh_history::{Event, EventKind, History};
 use std::{
     fs::{self, File},
@@ -18,11 +20,24 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
+/// How long a capture may take before the test fails. Long, for a loaded host.
+const DEADLINE: Duration = Duration::from_secs(20);
 struct Shell {
     child: Child,
     master: Option<File>,
     output: Vec<u8>,
     stage: &'static str,
+}
+impl support::Terminal for Shell {
+    fn keys(&mut self, bytes: &[u8]) {
+        self.send(bytes);
+    }
+    fn seen(&self) -> &[u8] {
+        &self.output
+    }
+    fn read_more(&mut self) {
+        self.read();
+    }
 }
 impl Drop for Shell {
     fn drop(&mut self) {
@@ -55,7 +70,9 @@ impl Shell {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
         assert_eq!(
+            // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -68,17 +85,30 @@ impl Shell {
             0
         );
         for descriptor in [master, slave] {
+            // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
             assert_eq!(
+                // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
                 unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) },
                 0
             );
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         let slave = unsafe { File::from_raw_fd(slave) };
-        let mut command = Command::new("/usr/bin/sandbox-exec");
-        command
-            .arg("-f")
-            .arg(policy)
-            .args(["/usr/bin/arch", "-arm64", "/bin/zsh", "-d"]);
+        // macOS: sandboxed arm64 zsh, real HOME read-only. Linux has neither tool: HOME
+        // becomes the fixture directory instead.
+        let mut command = if cfg!(target_os = "macos") {
+            let mut sandboxed = Command::new("/usr/bin/sandbox-exec");
+            sandboxed
+                .arg("-f")
+                .arg(policy)
+                .args(["/usr/bin/arch", "-arm64", "/bin/zsh"]);
+            sandboxed
+        } else {
+            let mut plain = Command::new("/bin/zsh");
+            plain.env("HOME", directory);
+            plain
+        };
+        command.arg("-d");
         if cold {
             command.arg("-i").env("ZDOTDIR", directory.join("zdot"));
         } else {
@@ -104,6 +134,7 @@ impl Shell {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
+        // SAFETY: the pre_exec closure calls only async-signal-safe functions (setsid, ioctl) and allocates nothing.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
@@ -112,8 +143,10 @@ impl Shell {
                 Ok(())
             });
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         Self {
             child: command.spawn().unwrap(),
+            // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
             master: Some(unsafe { File::from_raw_fd(master) }),
             output: vec![],
             stage: "startup",
@@ -128,6 +161,7 @@ impl Shell {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: the pointer is to one live, initialised pollfd and nfds is 1.
         if unsafe { libc::poll(&mut poll, 1, 10) } > 0 {
             let mut bytes = [0u8; 16384];
             if let Ok(length) = self.master.as_mut().unwrap().read(&mut bytes) {
@@ -163,12 +197,13 @@ impl Shell {
         let _ = fs::remove_file(&marker);
         self.send(&[29]);
         let mut sent = Instant::now();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
             self.read();
             // A probe sent during precmd/canonical-mode transition can be flushed
-            // before ZLE owns input. Retry the fixture widget, never the command.
-            if sent.elapsed() > Duration::from_millis(100) {
+            // before ZLE owns input. Retry the fixture widget, never the command, and rarely:
+            // queued ^] bytes keep terminal input pending, and daemon replies then go unread.
+            if sent.elapsed() > Duration::from_secs(1) {
                 self.send(&[29]);
                 sent = Instant::now();
             }
@@ -213,7 +248,7 @@ impl Shell {
         );
     }
     fn expect(&mut self, directory: &Path, check: impl Fn(&View) -> bool) -> View {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + DEADLINE;
         loop {
             let view = self.capture(directory);
             if check(&view) {
@@ -236,10 +271,10 @@ impl Shell {
         let _ = fs::remove_file(&marker);
         self.send(&[29]);
         let mut sent = Instant::now();
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + DEADLINE;
         while !marker.exists() {
             self.read();
-            if sent.elapsed() > Duration::from_millis(100) {
+            if sent.elapsed() > Duration::from_secs(1) {
                 self.send(&[29]);
                 sent = Instant::now();
             }
@@ -308,9 +343,7 @@ fn compiled_profile_cold_start_initializes_completion_before_first_editor() {
     let Some(profile) = compiled_profile() else {
         return;
     };
-    let directory = root
-        .join(".tmp")
-        .join(format!("runtime-cold-{}", std::process::id()));
+    let directory = support::scratch_root().join(format!("runtime-cold-{}", std::process::id()));
     for name in ["work", "zdot", "cache", "state", "data", "config/lib"] {
         fs::create_dir_all(directory.join(name)).unwrap();
     }
@@ -351,6 +384,7 @@ fn compiled_profile_cold_start_initializes_completion_before_first_editor() {
     history.commit(&events).unwrap();
     drop(history);
     let original = fs::read(&database).unwrap();
+    // SAFETY: getuid has no preconditions and cannot fail.
     let socket = directory.join(format!("flazsh-{}.sock", unsafe { libc::getuid() }));
     let daemon = Process(
         Command::new(env!("CARGO_BIN_EXE_flazsh"))
@@ -367,11 +401,7 @@ fn compiled_profile_cold_start_initializes_completion_before_first_editor() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    support::wait_for_listener(&socket, Duration::from_secs(5));
     // Private .zshrc runs before the first ever precmd/ZLE, rather than being
     // sourced into an editor which already initialized system completion.
     fs::write(
@@ -395,7 +425,7 @@ _cold_first_editor() {{
     print -r -- COLD_FIRST_EDITOR
   fi
 }}
-_cold_capture() {{ printf '%s\0%s\0%s\0%s\0%s\0%s' "$BUFFER" "$POSTDISPLAY" "$_FLAZSH_PROMPT_READY" "$_FLAZSH_PROMPT" "$CURSOR" "${{_FLAZSH_SUGGESTION:-}}" >| {view};print -r -- done >| {done}; }}
+_cold_capture() {{ if [[ -e {done} ]] || (( PENDING ));then return 0;fi;printf '%s\0%s\0%s\0%s\0%s\0%s' "$BUFFER" "$POSTDISPLAY" "$_FLAZSH_PROMPT_READY" "$_FLAZSH_PROMPT" "$CURSOR" "${{_FLAZSH_SUGGESTION:-}}" >| {view};print -r -- done >| {done}; }}
 _cold_preexec() {{ [[ -z $1 ]] || print -r -- executed >> {executed}; }}
 autoload -Uz add-zle-hook-widget
 autoload -Uz add-zsh-hook
@@ -433,7 +463,7 @@ unset _cold_map
         "actual cold main-map accept must select the native widget"
     );
     let wait_view = |shell: &mut Shell, check: &dyn Fn(&[String]) -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + DEADLINE;
         loop {
             let view = shell.cold_capture(&directory);
             if check(&view) {
@@ -518,11 +548,12 @@ fn runtime_adapter_does_nothing_to_noninteractive_shells() {
 #[test]
 #[ignore = "requires built native module; isolated readonly HOME and disconnected private socket"]
 fn native_opt_in_hook_order_preserves_history_ledger_and_environment() {
-    let directory = root()
-        .join(".tmp")
-        .join(format!("runtime-hook-order-{}", std::process::id()));
+    let directory =
+        support::scratch_root().join(format!("runtime-hook-order-{}", std::process::id()));
     fs::create_dir_all(directory.join("work")).unwrap();
     fs::create_dir_all(directory.join("alternate")).unwrap();
+    // The direnv backstop runs the legacy hook on cd only where an .envrc applies.
+    fs::write(directory.join("alternate/.envrc"), "").unwrap();
     let init = directory.join("hook-order.zsh");
     fs::write(&init, format!(r#"FLAZSH_HISTORY_ENABLED=1
 FLAZSH_ENV_ENABLED=1
@@ -549,9 +580,8 @@ print -r -- NATIVE_HOOK_ORDER_PASS
 #[test]
 #[ignore = "requires trusted source profile; isolated read-only HOME PTY, no native module"]
 fn source_profile_vi_escape_without_native_module() {
-    let directory = root()
-        .join(".tmp")
-        .join(format!("runtime-source-vi-{}", std::process::id()));
+    let directory =
+        support::scratch_root().join(format!("runtime-source-vi-{}", std::process::id()));
     for child in ["work", "cache", "data", "state"] {
         fs::create_dir_all(directory.join(child)).unwrap();
     }
@@ -617,9 +647,7 @@ fn compiled_profile_runtime_preserves_editor_widgets_and_native_prompt_updates()
     assert!(root.join("flazsh-module/flazsh.so").is_file());
     let ctl = root.join("target/debug/flazsh-ctl");
     assert!(ctl.is_file());
-    let directory = root
-        .join(".tmp")
-        .join(format!("runtime-adapter-{}", std::process::id()));
+    let directory = support::scratch_root().join(format!("runtime-adapter-{}", std::process::id()));
     fs::create_dir_all(directory.join("work")).unwrap();
     fs::create_dir_all(directory.join("alternate-fixture")).unwrap();
     let venv = directory.join("work/.venv");
@@ -704,6 +732,7 @@ fn compiled_profile_runtime_preserves_editor_widgets_and_native_prompt_updates()
     }
     drop(history);
     let before = fs::read(&database).unwrap();
+    // SAFETY: getuid has no preconditions and cannot fail.
     let socket = directory.join(format!("flazsh-{}.sock", unsafe { libc::getuid() }));
     let _daemon = Process(
         Command::new(env!("CARGO_BIN_EXE_flazsh"))
@@ -719,11 +748,7 @@ fn compiled_profile_runtime_preserves_editor_widgets_and_native_prompt_updates()
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    support::wait_for_listener(&socket, Duration::from_secs(5));
     let init = directory.join("runtime-test-init.zsh");
     let setup = format!(
         r##"source {profile} || exit 81
@@ -764,7 +789,7 @@ builtin alias -L > {aliases_after}
 bindkey -M emacs '^T' > {ctrl_t_after}
 bindkey -M emacs '^I' > {tab_after}
 bindkey -M vicmd h > {vi_after}
-_adapter_capture() {{ print -rn -- "$PWD" >| {cwd}; print -rn -- "$_FLAZSH_PROMPT" >| {prompt}; bindkey -lL main >| {main_map}; print -rn -- "$BUFFER" >| {buffer}; print -rn -- "$POSTDISPLAY" >| {ghost}; print -r -- "$CURSOR" >| {cursor}; print -rn -- "$KEYMAP" >| {keymap}; print -r -- "$_FLAZSH_EXIT_STATUS" >| {status}; print -r -- "$_FLAZSH_DURATION_MS" >| {duration}; print -rn -- "${{_FLAZSH_SUGGESTION:-}}" >| {native_suffix}; print -r -- "${{_FLAZSH_PROMPT_READY:-0}}" >| {prompt_generation}; print -rn -- "${{_FLAZSH_RPROMPT:-}}" >| {right_prompt}; print -r -- "${{_FLAZSH_PROMPT_REVISION:-0}} ${{_FLAZSH_SUGGEST_REVISION:-0}}" >| {revisions}; print -r -- done >| {done}; }}
+_adapter_capture() {{ if [[ -e {done} ]] || (( PENDING ));then return 0;fi;print -rn -- "$PWD" >| {cwd}; print -rn -- "$_FLAZSH_PROMPT" >| {prompt}; bindkey -lL main >| {main_map}; print -rn -- "$BUFFER" >| {buffer}; print -rn -- "$POSTDISPLAY" >| {ghost}; print -r -- "$CURSOR" >| {cursor}; print -rn -- "$KEYMAP" >| {keymap}; print -r -- "$_FLAZSH_EXIT_STATUS" >| {status}; print -r -- "$_FLAZSH_DURATION_MS" >| {duration}; print -rn -- "${{_FLAZSH_SUGGESTION:-}}" >| {native_suffix}; print -r -- "${{_FLAZSH_PROMPT_READY:-0}}" >| {prompt_generation}; print -rn -- "${{_FLAZSH_RPROMPT:-}}" >| {right_prompt}; print -r -- "${{_FLAZSH_PROMPT_REVISION:-0}} ${{_FLAZSH_SUGGEST_REVISION:-0}}" >| {revisions}; print -r -- done >| {done}; }}
 _adapter_pulse() {{ flazsh prompt 17; }}
 _adapter_clear_display() {{ POSTDISPLAY=; zle -R; }}
 _adapter_vi_probe() {{ print -r -- "$KEYMAP|$CURSOR|$BUFFER|$POSTDISPLAY" >| {vi_probe}; }}
@@ -1069,9 +1094,8 @@ fn fresh_native_vi_feature_isolation() {
     let Some(profile) = compiled_profile() else {
         return;
     };
-    let directory = root()
-        .join(".tmp")
-        .join(format!("runtime-vi-modes-{}", std::process::id()));
+    let directory =
+        support::scratch_root().join(format!("runtime-vi-modes-{}", std::process::id()));
     for child in ["work", "cache", "data", "state", "config"] {
         fs::create_dir_all(directory.join(child)).unwrap();
     }
@@ -1111,6 +1135,7 @@ fn fresh_native_vi_feature_isolation() {
     }
     drop(history);
     let before = fs::read(&database).unwrap();
+    // SAFETY: getuid has no preconditions and cannot fail.
     let socket = directory.join(format!("flazsh-{}.sock", unsafe { libc::getuid() }));
     let _daemon = Process(
         Command::new(env!("CARGO_BIN_EXE_flazsh"))
@@ -1126,11 +1151,7 @@ fn fresh_native_vi_feature_isolation() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    support::wait_for_listener(&socket, Duration::from_secs(3));
     fs::write(directory.join("work/two words.txt"), "fixture").unwrap();
     fs::write(directory.join("work/completion-space name.txt"), "fixture").unwrap();
     let prior = std::env::var("FLAZSH_TEST_VI_PRIOR").unwrap_or_default();
@@ -1239,7 +1260,8 @@ print -r -- FRESH_VI_READY
                     fs::remove_file(&result).unwrap();
                 }
                 if prior != "dynamic" {
-                    shell.send(&[3]);
+                    // Replies for the prompt or the picked value can be arriving.
+                    support::interrupt_line(&mut shell);
                 }
                 let deadline = Instant::now() + Duration::from_millis(500);
                 while Instant::now() < deadline {

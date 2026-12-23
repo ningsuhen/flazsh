@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-const MAX_ROWS: usize = 100_000;
+pub(crate) const MAX_ROWS: usize = 100_000;
 const MAX_EVIDENCE: usize = 4096;
 pub(crate) const MAX_CONTEXTS: usize = 1024;
 pub(crate) const MAX_MODELS: usize = 512;
@@ -364,6 +364,49 @@ pub(crate) fn evidence_cancellable(
     context: &Context,
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<Evidence>, Error> {
+    evidence_bounded(
+        read,
+        context,
+        cancelled,
+        i64::MAX,
+        crate::now(),
+        None,
+        MAX_ROWS,
+    )
+}
+
+/// The evidence the daemon would have computed for `context` just before history
+/// row `before`, at `now`. For offline replay only.
+pub(crate) fn evidence_before(
+    read: &Connection,
+    context: &Context,
+    before: i64,
+    now: i64,
+) -> Result<Vec<Evidence>, Error> {
+    evidence_bounded(read, context, || false, before, now, None, MAX_ROWS)
+}
+
+/// [`evidence_before`] taking its sample from a window loaded once for many runs. The same
+/// evidence, byte for byte; a run the window cannot answer falls back to the query.
+pub(crate) fn evidence_before_in(
+    read: &Connection,
+    window: &Window,
+    context: &Context,
+    before: i64,
+    now: i64,
+) -> Result<Vec<Evidence>, Error> {
+    evidence_bounded(read, context, || false, before, now, Some(window), MAX_ROWS)
+}
+
+fn evidence_bounded(
+    read: &Connection,
+    context: &Context,
+    cancelled: impl Fn() -> bool,
+    before: i64,
+    now: i64,
+    window: Option<&Window>,
+    limit: usize,
+) -> Result<Vec<Evidence>, Error> {
     let check = || {
         if cancelled() {
             Err(Error::Cancelled)
@@ -404,19 +447,117 @@ pub(crate) fn evidence_cancellable(
     }
     check()?;
     let (places, index) = load_places(read, context, &labels)?;
-    let mut sample = load_sample(read, &index, &check)?;
-    sample.sort_unstable_by_key(|row| {
-        (
-            places[row.place as usize].host,
-            row.session,
-            row.started,
-            row.id,
-        )
-    });
+    if let Some(sample) = window.and_then(|window| window.slice(before, now, limit)) {
+        return evidence_from_sample(&recent, &places, &sample, cancelled);
+    }
+    let mut sample = load_sample(read, &index, &check, before, now, limit)?;
+    sample.sort_unstable_by_key(|row| sort_key(&places, row));
     evidence_from_sample(&recent, &places, &sample, cancelled)
 }
 
+/// The order the transition pass needs: by host, session, time, then id.
+fn sort_key(places: &[PlaceFacts], row: &SampleRow) -> (u32, Option<i64>, Option<i64>, i64) {
+    (
+        places[row.place as usize].host,
+        row.session,
+        row.started,
+        row.id,
+    )
+}
+
+/// History rows loaded once, already in transition order, for many replayed runs. A run's
+/// sample is the newest `limit` rows before it; here it is a filter over the window, with no
+/// query and no sort. Nothing in the window depends on a run's context: host ranks and place
+/// positions come from the places table alone.
+pub(crate) struct Window {
+    /// In `sort_key` order.
+    sorted: Vec<SampleRow>,
+    /// (id, start) of the same rows, by id ascending.
+    by_id: Vec<(i64, Option<i64>)>,
+    /// True when no history row older than the window exists.
+    complete: bool,
+}
+
+impl Window {
+    /// Rows for runs whose `before` lies in `lowest..=highest`: from `limit` rows older than
+    /// `lowest` (and a margin for rows dropped by a run's time filter) up to `highest`.
+    pub(crate) fn load(
+        read: &Connection,
+        lowest: i64,
+        highest: i64,
+        limit: usize,
+    ) -> Result<Self, Error> {
+        let (places, index) = load_places(read, &Context::default(), &HashMap::new())?;
+        let floor: Option<i64> = read
+            .query_row(
+                "SELECT id FROM history WHERE place_id IS NOT NULL AND id<?1 \
+                 ORDER BY id DESC LIMIT 1 OFFSET ?2",
+                [lowest, (limit + limit / 8) as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut statement = read.prepare(
+            "SELECT id,session,command_id,exit_status,start_time,place_id FROM history \
+             WHERE place_id IS NOT NULL AND id>=?1 AND id<?2 ORDER BY id",
+        )?;
+        let mut rows = statement.query([floor.unwrap_or(0), highest])?;
+        let mut sorted = Vec::new();
+        while let Some(row) = rows.next()? {
+            if let Some(&place) = index.get(&row.get::<_, i64>(5)?) {
+                sorted.push(SampleRow {
+                    id: row.get(0)?,
+                    session: row.get(1)?,
+                    command: row.get(2)?,
+                    status: row.get(3)?,
+                    started: row.get(4)?,
+                    place,
+                });
+            }
+        }
+        let by_id = sorted.iter().map(|row| (row.id, row.started)).collect();
+        sorted.sort_unstable_by_key(|row| sort_key(&places, row));
+        Ok(Self {
+            sorted,
+            by_id,
+            complete: floor.is_none(),
+        })
+    }
+
+    /// The sample the query would load for a run just before row `before`, at `now`, in order.
+    /// None when the window holds fewer than `limit` such rows and older ones exist.
+    fn slice(&self, before: i64, now: i64, limit: usize) -> Option<Vec<SampleRow>> {
+        let end = self.by_id.partition_point(|(id, _)| *id < before);
+        let mut taken = 0;
+        let mut cutoff = None;
+        for (id, started) in self.by_id[..end].iter().rev() {
+            if started.is_none_or(|started| started <= now) {
+                taken += 1;
+                cutoff = Some(*id);
+                if taken == limit {
+                    break;
+                }
+            }
+        }
+        if taken < limit && !self.complete {
+            return None;
+        }
+        let cutoff = cutoff?;
+        Some(
+            self.sorted
+                .iter()
+                .filter(|row| {
+                    row.id >= cutoff
+                        && row.id < before
+                        && row.started.is_none_or(|started| started <= now)
+                })
+                .copied()
+                .collect(),
+        )
+    }
+}
+
 /// One history row of the sample, reduced to integers; strings live in `PlaceFacts`.
+#[derive(Clone, Copy)]
 struct SampleRow {
     id: i64,
     session: Option<i64>,
@@ -498,14 +639,17 @@ fn load_sample(
     read: &Connection,
     index: &HashMap<i64, u32>,
     check: &impl Fn() -> Result<(), Error>,
+    before: i64,
+    now: i64,
+    limit: usize,
 ) -> Result<Vec<SampleRow>, Error> {
     let mut statement = read.prepare_cached(
         "SELECT id,session,command_id,exit_status,start_time,place_id FROM history \
-         WHERE (start_time IS NULL OR start_time<=?2) AND place_id IS NOT NULL \
+         WHERE (start_time IS NULL OR start_time<=?2) AND place_id IS NOT NULL AND id<?3 \
          ORDER BY id DESC LIMIT ?1",
     )?;
-    let mut rows = statement.query([MAX_ROWS as i64, crate::now()])?;
-    let mut sample = Vec::with_capacity(MAX_ROWS);
+    let mut rows = statement.query([limit as i64, now, before])?;
+    let mut sample = Vec::with_capacity(limit);
     while let Some(row) = rows.next()? {
         if sample.len() % 4096 == 0 {
             check()?;
@@ -1040,7 +1184,8 @@ mod cache_tests {
         });
         time("new sample only (load places + scan + sort)", &|| {
             let (places, index) = load_places(&read, &context, &HashMap::new()).unwrap();
-            let mut sample = load_sample(&read, &index, &|| Ok(())).unwrap();
+            let mut sample =
+                load_sample(&read, &index, &|| Ok(()), i64::MAX, crate::now(), MAX_ROWS).unwrap();
             sample.sort_unstable_by_key(|row| {
                 (
                     places[row.place as usize].host,
@@ -1051,5 +1196,127 @@ mod cache_tests {
             });
             std::hint::black_box(sample.len());
         });
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    /// A history of 700 rows over four hosts and sessions, with unknown hosts, sessions and
+    /// times, a few commands started "in the future", and one unplaced row.
+    fn history() -> Connection {
+        let read = Connection::open_in_memory().unwrap();
+        read.execute_batch(
+            "CREATE TABLE commands (id INTEGER PRIMARY KEY, argv TEXT);
+             CREATE TABLE places (id INTEGER PRIMARY KEY, host TEXT, dir TEXT);
+             CREATE TABLE history (id INTEGER PRIMARY KEY, session INT, command_id INT,
+               place_id INT, exit_status INT, start_time INT, duration INT);",
+        )
+        .unwrap();
+        for id in 1..=9 {
+            read.execute(
+                "INSERT INTO commands VALUES (?1, ?2)",
+                (id, format!("cmd{id}")),
+            )
+            .unwrap();
+        }
+        for (id, host, dir) in [
+            (1, Some("a"), "/p/x"),
+            (2, Some("a"), "/p/y"),
+            (3, Some("b"), "/p/x"),
+            (4, None, "/q"),
+            (5, Some(""), "/q"),
+        ] {
+            read.execute("INSERT INTO places VALUES (?1, ?2, ?3)", (id, host, dir))
+                .unwrap();
+        }
+        let mut state = 12345u64;
+        let mut next = move |modulus: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % modulus
+        };
+        for id in 1..=700i64 {
+            let session = (next(6) != 0).then(|| next(4) as i64);
+            let command = 1 + next(9) as i64;
+            let place = if id == 333 {
+                None
+            } else {
+                Some(1 + next(5) as i64)
+            };
+            let status = (next(3) == 0).then(|| next(2) as i64);
+            let started = match next(10) {
+                0 => None,
+                1 => Some(id * 10 + 5000),
+                _ => Some(id * 10),
+            };
+            read.execute(
+                "INSERT INTO history VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+                (id, session, command, place, status, started),
+            )
+            .unwrap();
+        }
+        read
+    }
+
+    #[test]
+    fn a_window_gives_the_evidence_the_query_gives() {
+        let read = history();
+        let contexts = [
+            Context::directory(b"/p/x".to_vec()),
+            Context {
+                directory: b"/p/y".to_vec(),
+                project_root: Some(b"/p".to_vec()),
+                project_type: Some("rust".into()),
+                recent: vec![
+                    RecentCommand {
+                        command: b"cmd2".to_vec(),
+                        exit_status: Some(0),
+                    },
+                    RecentCommand {
+                        command: b"cmd5".to_vec(),
+                        exit_status: None,
+                    },
+                ],
+            },
+        ];
+        let limit = 100;
+        let window = Window::load(&read, 400, 700, limit).unwrap();
+        let (mut compared, mut informative) = (0, 0);
+        // Runs inside the window, with a clock that cuts off some rows, and runs before it,
+        // which the window cannot answer and must hand back to the query.
+        for before in [700, 699, 650, 512, 401, 400, 333, 334, 300, 120, 50, 1] {
+            for now in [i64::MAX, 6000, 3500, 0] {
+                for context in &contexts {
+                    let query =
+                        evidence_bounded(&read, context, || false, before, now, None, limit)
+                            .unwrap();
+                    let windowed = evidence_bounded(
+                        &read,
+                        context,
+                        || false,
+                        before,
+                        now,
+                        Some(&window),
+                        limit,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        format!("{windowed:?}"),
+                        format!("{query:?}"),
+                        "before {before} now {now}"
+                    );
+                    compared += 1;
+                    informative += usize::from(!query.is_empty());
+                }
+            }
+        }
+        assert_eq!(compared, 96);
+        assert!(informative > 40, "{informative}");
+        // A run in the window is answered from it; one before it is not.
+        assert!(window.slice(650, i64::MAX, limit).is_some());
+        assert!(window.slice(300, i64::MAX, limit).is_none());
     }
 }

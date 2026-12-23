@@ -39,7 +39,11 @@ impl Fixture {
             .unwrap()
     }
     fn shell(&self, code: &str) -> Output {
+        self.shell_with(code, &[])
+    }
+    fn shell_with(&self, code: &str, env: &[(&str, &str)]) -> Output {
         Command::new("/bin/zsh")
+            .envs(env.iter().copied())
             .args(["-dfi", "-c", code, "fixture"])
             .arg(self.0.join("store/current/init.zsh"))
             .output()
@@ -148,6 +152,43 @@ print success
 }
 
 #[test]
+fn replay_keeps_path_entries_the_caller_added() {
+    const BUILD_PATH: &str = "/usr/bin:/bin";
+    let print_path = r#"source "$1" || exit 1; print -r -- "$PATH""#;
+    let edited = Fixture::new();
+    fs::write(
+        edited.0.join("input.zsh"),
+        "typeset -U path\npath=(/fixture/head $path /fixture/tail)\n",
+    )
+    .unwrap();
+    ok(&edited.build_with(&[("PATH", BUILD_PATH)]));
+    // An unchanged caller sees exactly the rc's result.
+    let same = edited.shell_with(print_path, &[("PATH", BUILD_PATH)]);
+    ok(&same);
+    assert_eq!(
+        String::from_utf8_lossy(&same.stdout).trim(),
+        "/fixture/head:/usr/bin:/bin:/fixture/tail"
+    );
+    // A caller's own entry sits where the rc expanded $path, as in stock zsh.
+    let caller = edited.shell_with(print_path, &[("PATH", "/caller/bin:/usr/bin:/bin")]);
+    ok(&caller);
+    assert_eq!(
+        String::from_utf8_lossy(&caller.stdout).trim(),
+        "/fixture/head:/caller/bin:/usr/bin:/bin:/fixture/tail"
+    );
+    // An rc that replaces the value outright still wins over the caller.
+    let replaced = Fixture::new();
+    fs::write(replaced.0.join("input.zsh"), "path=(/fixture/only)\n").unwrap();
+    ok(&replaced.build_with(&[("PATH", BUILD_PATH)]));
+    let result = replaced.shell_with(print_path, &[("PATH", "/caller/bin:/usr/bin:/bin")]);
+    ok(&result);
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout).trim(),
+        "/fixture/only"
+    );
+}
+
+#[test]
 fn partially_enabled_modules_replay_only_their_captured_features() {
     let fixture = Fixture::new();
     fs::write(
@@ -196,6 +237,74 @@ builtin zpty -L >/dev/null || exit 6
 loaded zsh/zpty || exit 7
 zf_mkdir -p -- "${1:h:h:h}/zf-probe" || exit 8
 [[ $(builtin whence -w rm mv) != *builtin* ]] || exit 9
+print success
+"#,
+    );
+    ok(&result);
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "success");
+}
+
+#[test]
+fn a_function_whose_body_another_copies_is_loaded_eagerly() {
+    // zsh-autocomplete installs wrappers as `functions[$1]="$functions[.impl:$1]"`.
+    // A lazily loaded source is an autoload stub, and the copy then fails with
+    // "function definition file not found"; that broke its completion list.
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("input.zsh"),
+        ".plugin:impl:target() { print -r -- wrapped; }\n\
+         .plugin:shadow() { functions[$1]=\"$functions[.plugin:impl:$1]\"; }\n\
+         .plugin:literal() { print -r -- literal; }\n\
+         .plugin:copy-literal() { functions[copied]=\"$functions[.plugin:literal]\"; }\n\
+         .plugin:patch() { functions[old:$1]=\"$functions[$1]\"; }\n\
+         untouched() { print -r -- lazy; }\n",
+    )
+    .unwrap();
+    ok(&fixture.build());
+    let result = fixture.shell(
+        r#"
+source "$1" || exit 1
+stub() { [[ $functions[$1] == *'autoload -X'* ]] }
+stub .plugin:impl:target && exit 2
+stub .plugin:literal && exit 3
+# Only names a copy can reach load early; a bare `$functions[$1]` names none.
+stub untouched || exit 4
+stub .plugin:shadow || exit 5
+.plugin:shadow target
+[[ $(target 2>&1) == wrapped ]] || exit 6
+.plugin:copy-literal
+[[ $(copied 2>&1) == literal ]] || exit 7
+[[ $(untouched) == lazy ]] || exit 8
+print success
+"#,
+    );
+    ok(&result);
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "success");
+}
+
+#[test]
+fn a_function_autoloaded_by_absolute_path_keeps_its_directory() {
+    // znap autoloads its helpers by absolute path, from a directory not on fpath.
+    // A replay by bare name searched fpath and failed at every prompt.
+    let fixture = Fixture::new();
+    let directory = fixture.0.join("off-fpath");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("..plugin.helper"), "print -r -- helper-ok\n").unwrap();
+    fs::write(
+        fixture.0.join("input.zsh"),
+        format!(
+            "autoload -Uz {}\n",
+            directory.join("..plugin.helper").display()
+        ),
+    )
+    .unwrap();
+    ok(&fixture.build());
+    let result = fixture.shell(
+        r#"
+source "$1" || exit 1
+(( ${fpath[(I)*off-fpath*]} )) && exit 2
+[[ $functions[..plugin.helper] == *'autoload -X'* ]] || exit 3
+[[ $(..plugin.helper 2>&1) == helper-ok ]] || exit 4
 print success
 "#,
     );
@@ -379,6 +488,127 @@ zmodload -e zsh/complist || exit 5
     assert!(String::from_utf8_lossy(&result.stderr).contains("readonly: UNKNOWN_PLUGIN_CONSTANT"));
 }
 
+#[test]
+fn hidden_parameters_keep_their_values() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("input.zsh"),
+        r#"
+typeset -ga FLAZSH_BUILD_GLOBALS=(hidden_scalar hidden_list hidden_table)
+typeset -gH hidden_scalar=kept
+typeset -gHa hidden_list=(one two)
+typeset -gHA hidden_table=(key value)
+"#,
+    )
+    .unwrap();
+    ok(&fixture.build());
+    ok(&fixture.shell(
+        r#"
+source "$1" || exit 1
+[[ $hidden_scalar == kept && $hidden_list[2] == two && $hidden_table[key] == value ]] || exit 2
+[[ ${(t)hidden_scalar} == *hideval* && ${(t)hidden_table} == *hideval* ]] || exit 3
+"#,
+    ));
+}
+
+/// compinit declares its tables hidden; without them Tab only beeps.
+#[test]
+fn hidden_parameters_from_compinit_survive_the_owner_profile() {
+    let fixture = Fixture::new();
+    let profile = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profile.zsh");
+    fs::write(
+        fixture.0.join("input.zsh"),
+        format!("source '{}'\n", profile.display()),
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("owner.zsh"),
+        format!(
+            "autoload -Uz compinit && compinit -u -d '{}'\n",
+            fixture.0.join("zcompdump").display()
+        ),
+    )
+    .unwrap();
+    ok(&fixture.build());
+    ok(&fixture.shell(
+        r#"
+source "$1" || exit 1
+(( $#_comps > 100 && $#_comp_options )) || exit 2
+[[ $_comp_setup == *localtraps* && $_comps[cd] == _cd ]] || exit 3
+"#,
+    ));
+}
+
+#[test]
+fn powerlevel10k_is_a_replaced_prompt_provider_and_never_captured() {
+    let fixture = Fixture::new();
+    let profile = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profile.zsh");
+    fs::write(
+        fixture.0.join("input.zsh"),
+        format!("source '{}'\n", profile.display()),
+    )
+    .unwrap();
+    let theme = fixture.0.join("p10k/internal");
+    fs::create_dir_all(&theme).unwrap();
+    fs::write(
+        theme.join("p10k.zsh"),
+        r#"
+typeset -gr __p9k_colors=256 __p9k_dump_file=/nonexistent __p9k_zshrc_u=1
+typeset -g _p9k__timer_start=1 P9K_TTY=old POWERLEVEL9K_MODE=nerdfont
+typeset -ga precmd_functions=(keep_prompt _p9k_precmd)
+_p9k_precmd() { :; }
+_p9k_helper() { :; }
+_p9k_line_init() { zle .reset-prompt; }
+_p9k_accept_line() { zle .accept-line; }
+p10k() { :; }
+builtin functions -M _p9k_on_expand 0 0 _p9k_helper
+prompt_powerlevel9k_teardown() { PROMPT='%m%# '; }
+zle -N zle-line-init _p9k_line_init
+zle -N accept-line _p9k_accept_line
+zle -N p9k-key _p9k_helper
+bindkey -M viins '^P' p9k-key
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("owner.zsh"),
+        format!(
+            r#"
+zmodload zsh/langinfo
+keep_prompt() {{ :; }}
+-dash-named() {{ print -r -- dash; }}
+fpath=('{root}' $fpath)
+source '{root}/internal/p10k.zsh'
+"#,
+            root = fixture.0.join("p10k").display()
+        ),
+    )
+    .unwrap();
+    ok(&fixture.build());
+    let current = fixture.0.join("store/current");
+    for entry in fs::read_dir(&current).unwrap().flatten() {
+        if let Ok(text) = fs::read_to_string(entry.path()) {
+            assert!(
+                !text.contains("p9k") && !text.contains("P9K_") && !text.contains("POWERLEVEL9K"),
+                "{} mentions p10k",
+                entry.path().display()
+            );
+        }
+    }
+    let result = fixture.shell(
+        r#"
+source "$1" || exit 1
+[[ $precmd_functions == keep_prompt ]] || exit 2
+(( ! ${+functions[p10k]} && ! ${+functions[_p9k_precmd]} )) || exit 3
+[[ $widgets[accept-line] == builtin ]] || exit 4
+(( ! ${+widgets[zle-line-init]} && ! ${+widgets[p9k-key]} )) || exit 5
+[[ $(builtin bindkey -M viins '^P' 2>/dev/null) != *p9k* ]] || exit 6
+[[ $(-dash-named) == dash ]] || exit 7
+"#,
+    );
+    ok(&result);
+}
+
 fn dependency_fixture(fixture: &Fixture) {
     let deps = fixture.0.join("inputs");
     fs::create_dir_all(deps.join("functions")).unwrap();
@@ -395,6 +625,35 @@ fn dependency_fixture(fixture: &Fixture) {
         format!("{}\n", deps.display()),
     )
     .unwrap();
+}
+
+#[test]
+fn compinit_dumps_are_never_dependency_inputs() {
+    let fixture = Fixture::new();
+    let nested = fixture.0.join("nested.zsh");
+    let dump = fixture.0.join("dumps/any-name");
+    fs::create_dir_all(dump.parent().unwrap()).unwrap();
+    fs::write(&nested, "# trusted nested input\n").unwrap();
+    fs::write(&dump, "#files: 1\tversion: 5.9\n_comps=()\n").unwrap();
+    let config = fixture.0.join("input.zsh");
+    fs::write(
+        &config,
+        format!(
+            "builtin source '{}'\nbuiltin source '{}'\n",
+            nested.display(),
+            dump.display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_flazsh-build"))
+        .arg("deps")
+        .arg(&config)
+        .output()
+        .unwrap();
+    ok(&out);
+    let roots = String::from_utf8(out.stdout).unwrap();
+    assert!(roots.lines().any(|l| Path::new(l) == nested), "{roots}");
+    assert!(!roots.lines().any(|l| Path::new(l) == dump), "{roots}");
 }
 
 fn verify_dependencies(fixture: &Fixture) -> Output {
@@ -544,8 +803,28 @@ fn dependency_missing_root_and_symlink_cycle_fail_closed() {
 fn dependency_budget_and_missing_manifest_fail_closed() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("input.zsh"), "fixture_loaded() { :; }\n").unwrap();
-    ok(&fixture.build());
-    assert!(!verify_dependencies(&fixture).status.success());
+    let built = fixture.build();
+    ok(&built);
+    let warning = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        warning.contains("no ") && warning.contains(".dependencies sidecar"),
+        "{warning}"
+    );
+    let rejected = verify_dependencies(&fixture);
+    assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        error.contains("built without a .dependencies sidecar"),
+        "{error}"
+    );
+    let missing = Command::new(env!("CARGO_BIN_EXE_flazsh-build"))
+        .arg("verify")
+        .arg(fixture.0.join("no-such-generation"))
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(error.contains("no generation at"), "{error}");
     let original = fs::read_link(fixture.0.join("store/current")).unwrap();
     dependency_fixture(&fixture);
     let oversized = fs::File::create(fixture.0.join("inputs/oversized")).unwrap();
@@ -958,4 +1237,36 @@ fn stale_stage_of_a_dead_build_is_swept_and_nothing_else_in_the_store() {
         outside.join("keep").exists(),
         "symlink targets must not be followed"
     );
+}
+
+#[test]
+fn help_exits_zero_and_bad_usage_is_plain_text() {
+    let bin = env!("CARGO_BIN_EXE_flazsh-build");
+    let help = std::process::Command::new(bin)
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).starts_with("usage: flazsh-build"));
+    let bad = std::process::Command::new(bin).output().unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(err.starts_with("usage: flazsh-build "), "{err}");
+    assert!(!err.contains("Error: \""), "{err}");
+    let version = std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(version.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        format!("flazsh-build {}", env!("CARGO_PKG_VERSION"))
+    );
+    let missing = std::process::Command::new(bin)
+        .args(["deps", "/nonexistent-flazsh-profile"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let err = String::from_utf8_lossy(&missing.stderr);
+    assert!(err.contains("/nonexistent-flazsh-profile: "), "{err}");
 }

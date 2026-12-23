@@ -401,6 +401,9 @@ mod tests {
     use std::{fs, os::unix::fs::DirBuilderExt, sync::atomic::AtomicU64};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     static NEXT: AtomicU64 = AtomicU64::new(1);
+    // The production provider deadline (flazsh_env::Config::default). The deadline
+    // runs from spawn, so a success fixture on a loaded runner needs this headroom.
+    const PROVIDER_DEADLINE: Duration = Duration::from_secs(10);
     struct Fixture {
         root: PathBuf,
         state: DaemonState,
@@ -580,7 +583,7 @@ printf '%s' '{"SET":"$(touch NEVER_EVALUATE)\n\t\u001b","DROP":null}'
             let timeout = if mode == "timeout" {
                 Duration::from_millis(80)
             } else {
-                Duration::from_secs(1)
+                PROVIDER_DEADLINE
             };
             let fixture = Fixture::new(timeout);
             let session = fixture.session("owner");
@@ -614,7 +617,7 @@ printf '%s' '{"SET":"$(touch NEVER_EVALUATE)\n\t\u001b","DROP":null}'
     }
     #[tokio::test]
     async fn old_generations_cwd_and_cross_session_cannot_expose_diff() {
-        let fixture = Fixture::new(Duration::from_secs(1));
+        let fixture = Fixture::new(PROVIDER_DEADLINE);
         let owner = fixture.session("owner");
         let other = fixture.session("other");
         let first = upload(&fixture, owner, "owner", 1, "slow");
@@ -666,7 +669,7 @@ printf '%s' '{"SET":"$(touch NEVER_EVALUATE)\n\t\u001b","DROP":null}'
     }
     #[tokio::test]
     async fn bounds_reject_oversize_parts_and_limit_global_reservations() {
-        let fixture = Fixture::new(Duration::from_secs(1));
+        let fixture = Fixture::new(PROVIDER_DEADLINE);
         let mut sessions = Vec::new();
         for n in 0..MAX_TRANSACTIONS + 1 {
             let token = format!("session{n}");
@@ -725,7 +728,7 @@ printf '%s' '{"SET":"$(touch NEVER_EVALUATE)\n\t\u001b","DROP":null}'
     }
     #[tokio::test]
     async fn complete_multichunk_snapshots_and_diffs_keep_epoch_and_frame_bounds() {
-        let fixture = Fixture::new(Duration::from_secs(1));
+        let fixture = Fixture::new(PROVIDER_DEADLINE);
         let session = fixture.session("chunks");
         let mut request = upload(&fixture, session, "chunks", 1, "chunks");
         let first = completed(&fixture, session, &request).await;
@@ -768,7 +771,7 @@ printf '%s' '{"SET":"$(touch NEVER_EVALUATE)\n\t\u001b","DROP":null}'
     }
     #[test]
     fn longest_cwd_prefix_and_chunk_still_fit_one_frame() {
-        let fixture = Fixture::new(Duration::from_secs(1));
+        let fixture = Fixture::new(PROVIDER_DEADLINE);
         let cwd = [b"/".as_slice(), &vec![b'x'; 4095]].concat();
         let token = "t".repeat(128);
         let session = fixture
@@ -805,7 +808,7 @@ printf '%s' '{"SET":"$(touch NEVER_EVALUATE)\n\t\u001b","DROP":null}'
     }
     #[tokio::test]
     async fn expired_or_disconnected_pending_work_cannot_restore_builder_memory() {
-        let fixture = Fixture::new(Duration::from_secs(1));
+        let fixture = Fixture::new(PROVIDER_DEADLINE);
         let session = fixture.session("owner");
         let request = upload(&fixture, session, "owner", 1, "slow");
         fixture
@@ -871,7 +874,7 @@ printf '%s' '{"SET":"$(touch NEVER_EVALUATE)\n\t\u001b","DROP":null}'
     }
     #[tokio::test]
     async fn daemon_connection_upload_notification_chunks_and_disconnect() {
-        let fixture = Fixture::new(Duration::from_secs(1));
+        let fixture = Fixture::new(PROVIDER_DEADLINE);
         let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
         let state = fixture.state.clone();
         let task =

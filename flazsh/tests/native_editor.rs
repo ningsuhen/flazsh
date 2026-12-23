@@ -1,4 +1,6 @@
 //! Requires `make -C flazsh-module ...`; uses an isolated controlling PTY.
+mod support;
+
 use flazsh_history::{Event, EventKind, History};
 use std::{
     fs::{self, File},
@@ -40,7 +42,9 @@ impl Shell {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
         assert_eq!(
+            // SAFETY: master and slave are valid out-pointers to c_ints; the termios pointer may be null and the winsize pointer is null or live.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -53,11 +57,14 @@ impl Shell {
             0
         );
         for fd in [master, slave] {
+            // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
             assert_eq!(
+                // SAFETY: fd is an open descriptor owned by this test; F_SETFD takes an integer flag, no pointer.
                 unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
                 0
             );
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         let slave = unsafe { File::from_raw_fd(slave) };
         let mut command = if std::env::var_os("FLAZSH_TEST_COMPILED_PROFILE").is_some() {
             let policy = directory.join("read-only-home.sb");
@@ -81,6 +88,7 @@ impl Shell {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
+        // SAFETY: the pre_exec closure calls only async-signal-safe functions (setsid, ioctl) and allocates nothing.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
@@ -89,8 +97,10 @@ impl Shell {
                 Ok(())
             });
         }
+        // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
         Self {
             child: command.spawn().unwrap(),
+            // SAFETY: the fd was just returned by openpty and has no other owner, so File takes sole ownership.
             master: Some(unsafe { File::from_raw_fd(master) }),
             output: Vec::new(),
         }
@@ -105,6 +115,7 @@ impl Shell {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: the pointer is to one live, initialised pollfd and nfds is 1.
         if unsafe { libc::poll(&mut poll, 1, 10) } > 0 {
             let mut buffer = [0u8; 8192];
             if let Ok(count) = self.master.as_mut().unwrap().read(&mut buffer) {
@@ -132,15 +143,28 @@ impl Shell {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             self.read();
-            if marker.is_file() {
+            // The shell creates the file before it writes it: poll until the cursor parses.
+            let cursor = fs::read_to_string(&marker).ok();
+            if let Some(cursor) = cursor.and_then(|text| text.trim().parse().ok()) {
                 return (
                     fs::read_to_string(directory.join("buffer")).unwrap(),
                     fs::read_to_string(directory.join("ghost")).unwrap(),
-                    fs::read_to_string(&marker).unwrap().trim().parse().unwrap(),
+                    cursor,
                 );
             }
         }
         panic!("capture missing: {}", String::from_utf8_lossy(&self.output));
+    }
+}
+impl support::Terminal for Shell {
+    fn keys(&mut self, bytes: &[u8]) {
+        self.send(bytes);
+    }
+    fn seen(&self) -> &[u8] {
+        &self.output
+    }
+    fn read_more(&mut self) {
+        self.read();
     }
 }
 fn quote(path: &Path) -> String {
@@ -155,9 +179,7 @@ fn native_contextual_typing_acceptance_and_unicode_cursor() {
         .unwrap()
         .to_owned();
     assert!(root.join("flazsh-module/flazsh.so").is_file());
-    let directory = root
-        .join(".tmp")
-        .join(format!("editor-{}", std::process::id()));
+    let directory = support::scratch_root().join(format!("editor-{}", std::process::id()));
     fs::create_dir_all(&directory).unwrap();
     let path = directory.join("history.db");
     let mut history = History::open(&path).unwrap();
@@ -195,6 +217,7 @@ fn native_contextual_typing_acceptance_and_unicode_cursor() {
     }
     history.commit(&events).unwrap();
     drop(history);
+    // SAFETY: getuid has no preconditions and cannot fail.
     let socket = directory.join(format!("flazsh-{}.sock", unsafe { libc::getuid() }));
     let daemon = Process(
         Command::new(env!("CARGO_BIN_EXE_flazsh"))
@@ -207,11 +230,7 @@ fn native_contextual_typing_acceptance_and_unicode_cursor() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    support::wait_for_listener(&socket, Duration::from_secs(3));
     let init = directory.join("editor-init.zsh");
     fs::write(&init,format!("HISTFILE={}\nSAVEHIST=0\nbindkey -e\nmodule_path=({} $module_path)\nzmodload flazsh || exit 80\nsource {}\nPROMPT='NATIVE> '; RPROMPT=\n_native_precmd() {{ flazsh prompt 0; }}\nprecmd_functions=(_native_precmd)\n_native_capture() {{ print -rn -- \"$BUFFER\" >| {}; print -rn -- \"$POSTDISPLAY\" >| {}; print -r -- \"$CURSOR\" >| {}; }}\nzle -N _native_capture\nbindkey '^X^B' _native_capture\nprint -r -- NATIVE_READY\n",quote(&directory.join("shell-history")),quote(&root.join("flazsh-module")),quote(&root.join("flazsh-module/suggestions.zsh")),quote(&directory.join("buffer")),quote(&directory.join("ghost")),quote(&directory.join("cursor")))).unwrap();
     if let Some(profile) = std::env::var_os("FLAZSH_TEST_COMPILED_PROFILE") {
@@ -247,6 +266,7 @@ fn native_contextual_typing_acceptance_and_unicode_cursor() {
     // the rest of the command up. Clearing it per key and repainting on the
     // answer drew a blank frame per keystroke (flicker).
     let pid = daemon.0.id() as libc::pid_t;
+    // SAFETY: kill takes plain integers; the pid is a process this test spawned.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
     shell.send(b"e");
     let view = shell.capture(&directory);
@@ -263,6 +283,7 @@ fn native_contextual_typing_acceptance_and_unicode_cursor() {
         "deleted back"
     );
     shell.send(b"l");
+    // SAFETY: kill takes plain integers; the pid is a process this test spawned.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
     shell.send(b"\x1b[F");
     assert_eq!(
@@ -270,9 +291,9 @@ fn native_contextual_typing_acceptance_and_unicode_cursor() {
         "clear",
         "acceptance must edit rather than execute"
     );
-    shell.send(&[3]);
-    shell.output.clear();
-    shell.wait(b"NATIVE> ");
+    // Replies for the accepted line can still be arriving.
+    support::interrupt_line(&mut shell);
+    assert_eq!(shell.capture(&directory).0, "", "Ctrl-C left the line");
     let text = "printf 'naïve π 🦀'";
     shell.send(text.as_bytes());
     shell.send(b"\x1b[D\x1b[D");

@@ -20,8 +20,44 @@ struct Args {
     context: String,
     /// Churn rounds; 0 runs the single persistent-connection soak instead.
     churn: usize,
+    /// `LABEL:P50_US:P99_US`: fail the run when that operation's percentile round trip exceeds it.
+    budgets: Budgets,
 }
-fn args() -> Result<Args> {
+/// The budgets, and every one passed so far: the run measures each op before it fails.
+#[derive(Default)]
+struct Budgets {
+    limits: Vec<Budget>,
+    over: Vec<String>,
+}
+impl Budgets {
+    fn verdict(&self) -> Result<()> {
+        ensure!(
+            self.over.is_empty(),
+            "budget exceeded for {}",
+            self.over.join("; ")
+        );
+        Ok(())
+    }
+}
+struct Budget {
+    label: String,
+    p50: Duration,
+    p99: Duration,
+}
+fn budget(text: &str) -> Result<Budget> {
+    let mut parts = text.split(':');
+    let (Some(label), Some(p50), Some(p99), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        anyhow::bail!("budget is LABEL:P50_US:P99_US, got {text}");
+    };
+    Ok(Budget {
+        label: label.into(),
+        p50: Duration::from_micros(p50.parse()?),
+        p99: Duration::from_micros(p99.parse()?),
+    })
+}
+fn args(arguments: impl IntoIterator<Item = String>) -> Result<Args> {
     let mut result = Args {
         clients: 300,
         iters: 3000,
@@ -30,8 +66,9 @@ fn args() -> Result<Args> {
         idle: Duration::from_secs(5),
         context: "directory".into(),
         churn: 0,
+        budgets: Budgets::default(),
     };
-    let mut arguments = std::env::args().skip(1);
+    let mut arguments = arguments.into_iter();
     while let Some(flag) = arguments.next() {
         let value = arguments.next().context("expected flag value")?;
         match flag.as_str() {
@@ -42,6 +79,7 @@ fn args() -> Result<Args> {
             "--idle" => result.idle = Duration::from_secs(value.parse()?),
             "--context" => result.context = value,
             "--churn" => result.churn = value.parse()?,
+            "--budget" => result.budgets.limits.push(budget(&value)?),
             _ => anyhow::bail!("unknown option: {flag}"),
         }
     }
@@ -76,7 +114,13 @@ fn percentile(values: &[Duration], percent: usize) -> Option<Duration> {
         .get(sorted.len().saturating_sub(1) * percent.min(100) / 100)
         .copied()
 }
-fn latency(label: &str, values: &[Duration], expected: usize, wall: Duration) -> Result<()> {
+fn latency(
+    label: &str,
+    values: &[Duration],
+    expected: usize,
+    wall: Duration,
+    budgets: &mut Budgets,
+) -> Result<()> {
     ensure!(
         values.len() == expected,
         "incomplete {label}: {} of {expected}",
@@ -90,6 +134,15 @@ fn latency(label: &str, values: &[Duration], expected: usize, wall: Duration) ->
         percentile(values, 99).map(|d| d.as_nanos()),
         values.iter().max().map(|d| d.as_nanos())
     );
+    for budget in budgets.limits.iter().filter(|budget| budget.label == label) {
+        let (p50, p99) = (percentile(values, 50), percentile(values, 99));
+        if !(p50.is_some_and(|p| p <= budget.p50) && p99.is_some_and(|p| p <= budget.p99)) {
+            budgets.over.push(format!(
+                "{label}: p50 {p50:?} (limit {:?}), p99 {p99:?} (limit {:?})",
+                budget.p50, budget.p99
+            ));
+        }
+    }
     Ok(())
 }
 #[derive(Clone, Copy)]
@@ -267,7 +320,11 @@ async fn churn(args: &Args, cwd: &str, prefix: &str, history: bool) -> Result<()
 }
 
 pub async fn run() -> Result<()> {
-    let args = args()?;
+    run_with(std::env::args().skip(1)).await
+}
+/// The soak with explicit arguments, so a test can drive it in process.
+pub async fn run_with(arguments: impl IntoIterator<Item = String>) -> Result<()> {
+    let mut args = args(arguments)?;
     let fixture = std::env::var_os("FLAZSH_BENCH_FIXTURE_DB");
     if let Some(path) = &fixture {
         ensure!(
@@ -302,7 +359,13 @@ pub async fn run() -> Result<()> {
         clients.iter().all(|client| client.boot == clients[0].boot),
         "daemon restarted during connect"
     );
-    latency("HELLO", &hellos, args.clients, started.elapsed())?;
+    latency(
+        "HELLO",
+        &hellos,
+        args.clients,
+        started.elapsed(),
+        &mut args.budgets,
+    )?;
     let (retained, values, wall) = round(
         clients,
         args.clients,
@@ -313,7 +376,13 @@ pub async fn run() -> Result<()> {
     )
     .await?;
     clients = retained;
-    latency("warmup_PING", &values, args.clients, wall)?;
+    latency(
+        "warmup_PING",
+        &values,
+        args.clients,
+        wall,
+        &mut args.budgets,
+    )?;
     let before_idle = metrics::report("connected_before_idle", args.daemon_pid);
     let started = Instant::now();
     clients = idle(clients, args.idle).await?;
@@ -329,7 +398,13 @@ pub async fn run() -> Result<()> {
     )
     .await?;
     clients = retained;
-    latency("same_stream_post_idle_PING", &values, args.clients, wall)?;
+    latency(
+        "same_stream_post_idle_PING",
+        &values,
+        args.clients,
+        wall,
+        &mut args.budgets,
+    )?;
     println!(
         "persistence retained_through_idle={} post_idle_verified={} reconnects_during_idle=0",
         clients.len(),
@@ -347,7 +422,7 @@ pub async fn run() -> Result<()> {
     )
     .await?;
     clients = retained;
-    latency("PING", &values, args.iters, wall)?;
+    latency("PING", &values, args.iters, wall, &mut args.budgets)?;
     if fixture.is_some() {
         let mode = if args.context == "directory" {
             "context"
@@ -365,7 +440,13 @@ pub async fn run() -> Result<()> {
         .await?;
         clients = retained;
         if mode != "none" {
-            latency("context_prepare", &values, args.clients, wall)?;
+            latency(
+                "context_prepare",
+                &values,
+                args.clients,
+                wall,
+                &mut args.budgets,
+            )?;
         }
         metrics::report("after_context_prepare", args.daemon_pid);
         for (operation, label) in [
@@ -375,7 +456,7 @@ pub async fn run() -> Result<()> {
             let (retained, values, wall) =
                 round(clients, args.iters, operation, &cwd, &prefix, &args.context).await?;
             clients = retained;
-            latency(label, &values, args.iters, wall)?;
+            latency(label, &values, args.iters, wall, &mut args.budgets)?;
             metrics::report(label, args.daemon_pid);
         }
     }
@@ -406,6 +487,7 @@ pub async fn run() -> Result<()> {
         &values,
         args.clients,
         wall,
+        &mut args.budgets,
     )?;
     adversarial(&args.socket).await?;
     let victim = clients.pop().context("missing reconnect client")?;
@@ -429,7 +511,13 @@ pub async fn run() -> Result<()> {
         &args.context,
     )
     .await?;
-    latency("post_adversarial_PING", &values, args.clients, wall)?;
+    latency(
+        "post_adversarial_PING",
+        &values,
+        args.clients,
+        wall,
+        &mut args.budgets,
+    )?;
     let replies = retired_replies + clients.iter().map(|c| c.replies).sum::<usize>();
     let expected = 5 * args.clients
         + args.iters
@@ -450,7 +538,7 @@ pub async fn run() -> Result<()> {
     );
     println!("scenario oversized_peer=rejected reconnect_same_token=validated external_restart=not_run final_connected={} total_validated_replies={} expected_replies={} validated_pushes={}",clients.len(),replies,expected,retired_pushes+clients.iter().map(|c|c.pushes).sum::<usize>());
     metrics::report("final_connected", args.daemon_pid);
-    Ok(())
+    args.budgets.verdict()
 }
 
 #[cfg(test)]
@@ -476,6 +564,22 @@ mod tests {
         assert_eq!(stat(&frame, "footprint_kb"), Some(1234));
         assert_eq!(stat(&frame, "footprint"), None);
         assert_eq!(stat(&frame, "missing"), None);
+    }
+    #[test]
+    fn every_budget_is_checked() {
+        let mut budgets = Budgets::default();
+        let slow = [Duration::from_millis(1)];
+        for label in ["PROMPT_CONTEXT", "EDIT"] {
+            budgets
+                .limits
+                .push(budget(&format!("{label}:1:1")).unwrap());
+            latency(label, &slow, 1, Duration::ZERO, &mut budgets).unwrap();
+        }
+        let error = budgets.verdict().unwrap_err().to_string();
+        assert!(
+            error.contains("PROMPT_CONTEXT") && error.contains("EDIT"),
+            "{error}"
+        );
     }
     #[test]
     fn uneven_iterations_are_not_silently_dropped() {
