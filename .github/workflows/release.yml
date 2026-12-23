@@ -1,8 +1,7 @@
 name: Release
 
+# Run by hand: a published crate or formula cannot be taken back, so pushing a tag releases nothing.
 on:
-  push:
-    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
       tag:

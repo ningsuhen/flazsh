@@ -30,6 +30,7 @@ fn mock_daemon(listener: UnixListener) {
         let n = match stream.read(&mut buf) {
             Ok(0) => return,
             Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return,
         };
         let mut frames = Vec::new();

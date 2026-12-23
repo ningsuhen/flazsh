@@ -1073,7 +1073,9 @@ fn startup_and_prompt_fork_counts_stay_under_ceiling() {
 /// The exact line the live `~/.zshenv` needs (also quoted in allocator.zsh).
 const GUARD_LINE: &str = "[[ -o interactive && -r $HOME/.local/share/flazsh/runtime/allocator.zsh ]] && builtin source $HOME/.local/share/flazsh/runtime/allocator.zsh";
 
-const GUARD_ZSHENV: &str = r#"print -r -- "zshenv pid=$$ mse=${MallocSpaceEfficient:-unset}" >> $COUNTER
+// Ubuntu's /etc/zsh/zshrc runs compinit, which stops at a question when it finds insecure directories.
+const GUARD_ZSHENV: &str = r#"skip_global_compinit=1
+print -r -- "zshenv pid=$$ mse=${MallocSpaceEfficient:-unset}" >> $COUNTER
 [[ -z $BASELINE ]] && GUARD_LINE
 "#;
 

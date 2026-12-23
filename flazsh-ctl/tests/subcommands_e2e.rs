@@ -157,7 +157,11 @@ impl Daemon {
             let mut got = false;
             let mut bytes = [0; 4096];
             while !got {
-                let n = stream.read(&mut bytes).unwrap();
+                // A read with a timeout is not restarted after a signal, so it is retried here.
+                let n = match stream.read(&mut bytes) {
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    read => read.unwrap(),
+                };
                 assert!(n > 0, "daemon closed during {op}");
                 parser
                     .feed(&bytes[..n], |f| got |= f.reqid == reqid)
