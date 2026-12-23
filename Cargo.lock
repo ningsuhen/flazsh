@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "flazsh"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "flazsh-env",
@@ -175,18 +175,18 @@ dependencies = [
 
 [[package]]
 name = "flazsh-build"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "flazsh-client-core"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "flazsh-ctl"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "flazsh",
@@ -201,14 +201,14 @@ dependencies = [
 
 [[package]]
 name = "flazsh-cutover"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "flazsh-env"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64",
  "flate2",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "flazsh-harness"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "flazsh",
@@ -232,11 +232,11 @@ dependencies = [
 
 [[package]]
 name = "flazsh-highlight"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "flazsh-hints"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "flazsh-history",
  "rusqlite",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "flazsh-history"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "memchr",
  "rusqlite",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "flazsh-metrics"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "flazsh-prompt"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "flazsh-metrics",
  "git2",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "flazsh-retire"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "flazsh-cutover",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "flazsh-service"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "flazsh-history",
  "flazsh-metrics",

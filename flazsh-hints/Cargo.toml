@@ -10,7 +10,7 @@ categories.workspace = true
 description = "Failure hints for flazsh: what went wrong, and the fix, after a command fails"
 
 [dependencies]
-flazsh-history = { path = "../flazsh-history", version = "0.2.2" }
+flazsh-history = { path = "../flazsh-history", version = "0.2.3" }
 rusqlite.workspace = true
 
 [lints]

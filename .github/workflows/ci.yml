@@ -29,6 +29,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # The tests run /bin/zsh under en_US.UTF-8 and the store sweep needs lsof; do not rely on the image for them.
+      - name: Install zsh and test tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh tmux lsof locales
+          sudo locale-gen en_US.UTF-8
+
       - name: Install toolchain
         run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
 
@@ -62,7 +70,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Build the zsh module
         run: |
@@ -70,7 +78,8 @@ jobs:
           curl -fsSL https://sourceforge.net/projects/zsh/files/zsh/5.9/zsh-5.9.tar.xz/download -o "$RUNNER_TEMP/zsh.tar.xz"
           mkdir "$RUNNER_TEMP/zsh-src"
           tar -xf "$RUNNER_TEMP/zsh.tar.xz" -C "$RUNNER_TEMP/zsh-src" --strip-components=1
-          (cd "$RUNNER_TEMP/zsh-src" && ./configure >/dev/null)
+          # configure alone leaves zsh.mdh and the other headers the module includes ungenerated.
+          (cd "$RUNNER_TEMP/zsh-src" && ./configure --with-tcsetpgrp >/dev/null && make config.h config.modules >/dev/null && make -C Src headers >/dev/null)
           make -C flazsh-module ZSH_SOURCE="$RUNNER_TEMP/zsh-src"
 
       - name: Set up three fresh homes and run the full cutover in each
@@ -115,6 +124,12 @@ jobs:
             test ! -e "$home/.zshrc.pre-flazsh"
             echo "ok  $name"
           }
+
+          # apply.sh's preflight needs a running daemon: one on a temporary socket serves all three homes.
+          export FLAZSH_SOCKET="$RUNNER_TEMP/flazsh.sock" FLAZSH_LOCK="$RUNNER_TEMP/flazsh.lock"
+          "$repo/target/release/flazsh" &
+          daemon=$!
+          trap 'kill "$daemon" 2>/dev/null || true' EXIT
 
           vanilla=$(mktemp -d)
           plugins "$vanilla"

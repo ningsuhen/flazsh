@@ -15,7 +15,7 @@ libc = "0.2"
 git2 = { version = "0.21", default-features = false }
 unicode-width = "0.2"
 tokio = { version = "1", features = ["sync"] }
-flazsh-metrics = { path = "../flazsh-metrics", version = "0.2.2" }
+flazsh-metrics = { path = "../flazsh-metrics", version = "0.2.3" }
 notify = "8"
 tracing.workspace = true
 serde = { version = "1", features = ["derive"] }

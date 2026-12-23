@@ -3,7 +3,7 @@ resolver = "2"
 members = ["flazsh", "flazsh-ctl", "flazsh-harness", "flazsh-prompt", "flazsh-history", "flazsh-hints", "flazsh-service", "flazsh-build", "flazsh-env", "flazsh-client-core", "flazsh-retire", "flazsh-cutover", "flazsh-metrics", "flazsh-highlight"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "MIT"
 authors = ["Ning Waikhom"]
