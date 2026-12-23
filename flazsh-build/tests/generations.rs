@@ -283,6 +283,29 @@ print success
 }
 
 #[test]
+fn a_subscript_with_brackets_inside_still_names_its_functions() {
+    // zinit reads `$functions[.zinit-formatter-$match[7]]`. Cut off at the first bracket it
+    // was a bad pattern, which ended the capture without its state file.
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("input.zsh"),
+        ".plugin:fmt-url() { print -r -- url; }\n\
+         .plugin:format() { print -r -- \"$functions[.plugin:fmt-$match[1]]\"; }\n\
+         untouched() { print -r -- lazy; }\n",
+    )
+    .unwrap();
+    ok(&fixture.build());
+    let result = fixture.shell(
+        r#"
+source "$1" || exit 1
+[[ $functions[.plugin:fmt-url] == *'autoload -X'* ]] && exit 2
+[[ $functions[untouched] == *'autoload -X'* ]] || exit 3
+"#,
+    );
+    ok(&result);
+}
+
+#[test]
 fn a_function_autoloaded_by_absolute_path_keeps_its_directory() {
     // znap autoloads its helpers by absolute path, from a directory not on fpath.
     // A replay by bare name searched fpath and failed at every prompt.
@@ -797,6 +820,18 @@ fn dependency_missing_root_and_symlink_cycle_fail_closed() {
     assert!(!verify_dependencies(&fixture).status.success());
     symlink(fixture.0.join("inputs"), fixture.0.join("inputs/cycle")).unwrap();
     assert!(!fixture.build().status.success());
+}
+
+#[test]
+fn dev_null_is_a_valid_dependency_input() {
+    let fixture = Fixture::new();
+    dependency_fixture(&fixture);
+    // zinit sources /dev/null, so it gets listed; a link to it inside an input is the same case.
+    std::os::unix::fs::symlink("/dev/null", fixture.0.join("inputs/null")).unwrap();
+    let sidecar = fixture.0.join("input.zsh.dependencies");
+    let contract = fs::read_to_string(&sidecar).unwrap();
+    fs::write(&sidecar, format!("{contract}/dev/null\n")).unwrap();
+    ok(&fixture.build());
 }
 
 #[test]

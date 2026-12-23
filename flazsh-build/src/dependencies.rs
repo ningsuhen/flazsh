@@ -125,6 +125,9 @@ impl Snapshot<'_> {
                 return Err("dependency snapshot budget exceeded".into());
             }
             field(&mut self.bytes, &content);
+        } else if real == Path::new("/dev/null") {
+            // Plugin managers `source /dev/null`, so it is listed as an input; it has no content.
+            self.bytes.push(b'n');
         } else {
             return Err("unsupported dependency file type".into());
         }

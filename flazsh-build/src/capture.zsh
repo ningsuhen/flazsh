@@ -263,15 +263,17 @@ function __flazsh_capture {
   # through $functions[...] is loaded eagerly. Expansions in the subscript match any
   # text; a subscript that is nothing but an expansion names no particular function.
   local -a __flazsh_eager=() __flazsh_eager_patterns=()
-  local __flazsh_rest __flazsh_subscript __flazsh_pattern
+  local __flazsh_rest __flazsh_subscript __flazsh_literal
   for __flazsh_name in $__flazsh_compiled; do
     __flazsh_rest=$functions[$__flazsh_name]
-    while [[ $__flazsh_rest =~ '\$\{?functions\[([^]]+)\]' ]]; do
+    # The subscript may itself hold one, as in zinit's `$functions[name-$match[7]]`.
+    while [[ $__flazsh_rest =~ '\$\{?functions\[(([^][]|\[[^]]*\])+)\]' ]]; do
       __flazsh_subscript=${match[1]//[\"\']/}
       __flazsh_rest=${__flazsh_rest[MEND+1,-1]}
       [[ $__flazsh_subscript == \(* ]] && continue
-      __flazsh_pattern=${${__flazsh_subscript//\$\{[^\}]#\}/\*}//\$[[:alnum:]_\#@]##/\*}
-      [[ -n ${__flazsh_pattern//\*/} ]] && __flazsh_eager_patterns+=( $__flazsh_pattern )
+      # Expansions become NUL, then `*`; what is left is quoted so it matches only itself.
+      __flazsh_literal=${${__flazsh_subscript//\$\{[^\}]#\}/$'\0'}//\$[[:alnum:]_\#@]##(\[[^\]]#\])#/$'\0'}
+      [[ -n ${__flazsh_literal//$'\0'/} ]] && __flazsh_eager_patterns+=( ${${(b)__flazsh_literal}//$'\0'/\*} )
     done
   done
   for __flazsh_pattern in ${(u)__flazsh_eager_patterns}; do
@@ -349,5 +351,6 @@ function __flazsh_capture {
   print -r -- "$ZSH_VERSION" > "$__flazsh_out/zsh-version"
   print -r -- "$$" > "$__flazsh_out/capture-pid"
 }
-__flazsh_capture "$2" || exit 1
-exit 0
+# This shell is interactive: a fatal error drops the whole line and reads on, so success must be on it.
+__flazsh_capture "$2" && exit 0
+exit 1
