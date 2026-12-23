@@ -1093,7 +1093,8 @@ fn refresh_requires_a_contract_and_yields_to_a_concurrent_refresh() {
         !fixture.0.join("store/current").exists(),
         "loser builds nothing"
     );
-    drop(lock);
+    // Unlock rather than drop: a child another test is spawning can hold the open file until exec.
+    lock.unlock().unwrap();
     ok(&flazsh_build(&fixture, &["refresh"]));
 }
 
