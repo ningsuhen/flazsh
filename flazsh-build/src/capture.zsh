@@ -79,6 +79,20 @@ function __flazsh_capture {
   local -a __flazsh_stable=( ${FLAZSH_BUILD_GLOBALS[@]} )
   local -a __flazsh_runtime=( ${FLAZSH_BUILD_RUNTIME_GLOBALS[@]} )
   local -i __flazsh_invalid=0
+  # A generation is plain text on disk and outlives a rotated value, so a name that
+  # looks like it holds a secret is never written: the shell takes it from its
+  # environment. Names that only say where something is (a file, a directory) stay.
+  local -a __flazsh_secrets=()
+  for __flazsh_name in ${(ok)parameters}; do
+    [[ $__flazsh_name == (#i)((*_|)(key|keys|secret|secrets|token|tokens|password|passwd|passphrase|pat|dsn|credential|credentials|auth|sid)(_*|)|*(apikey|secretkey|accesskey|token|secret|password|passwd)|*_url) ]] || continue
+    [[ $__flazsh_name == __flazsh_* || $__flazsh_name == (#i)*_(file|path|dir|sock|home) ]] && continue
+    [[ $parameters[$__flazsh_name] == *special* ]] && continue
+    (( ${__flazsh_special_config[(Ie)$__flazsh_name]} )) && continue
+    __flazsh_secrets+=( $__flazsh_name )
+  done
+  __flazsh_excluded_params+=( $__flazsh_secrets )
+  local -a __flazsh_dropped=( ${__flazsh_secrets:*__flazsh_stable} )
+  (( $#__flazsh_dropped )) && print -u2 -r -- "not written, looks like a secret: $__flazsh_dropped"
   __flazsh_unhide
   builtin unfunction __flazsh_unhide
   # Capturing arbitrary globals could freeze a PID, descriptor, daemon session,
@@ -131,6 +145,9 @@ function __flazsh_capture {
     fi
     # Config names (e.g. HISTFILE) are emitted once, by the special-config loop below.
     (( ${__flazsh_special_config[(Ie)$__flazsh_name]} )) && continue
+    # Inherited from the environment and left alone by the rc: not the rc's to set.
+    [[ $parameters[$__flazsh_name] == *export* &&
+       $__flazsh_before[$__flazsh_name] == "$(builtin typeset -p "$__flazsh_name")" ]] && continue
     builtin typeset -p "$__flazsh_name" >> "$__flazsh_out/globals.zsh" || return 1
   done
   (( __flazsh_invalid )) && return 1

@@ -112,7 +112,12 @@ pub(crate) fn build(config: &Path, store: &Path) -> Result<PathBuf> {
             input.display()
         );
     }
-    fs::create_dir_all(store.join("generations"))?;
+    let generations = store.join("generations");
+    fs::create_dir_all(&generations)?;
+    // A generation is the user's own configuration: nobody else may read it.
+    for dir in [&store, &generations] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let token = format!("{}-{stamp}", std::process::id());
     let stage = Stage(store.join(format!(".stage-{token}")));
@@ -164,6 +169,13 @@ pub(crate) fn build(config: &Path, store: &Path) -> Result<PathBuf> {
         contract.validate_fpath(&fs::read(stage.0.join("fpath.inputs"))?)?;
         contract.validate()?;
         fs::write(stage.0.join("dependencies.manifest"), contract.encode())?;
+    }
+    // Names only: the capture never prints a value here.
+    for line in String::from_utf8_lossy(&capture.stderr)
+        .lines()
+        .filter(|line| line.starts_with("not written, looks like a secret:"))
+    {
+        eprintln!("flazsh-build: warning: {line}");
     }
     fs::write(stage.0.join("compile.zsh"), include_str!("compile.zsh"))?;
     // A .zwc is only readable by the zsh version that wrote it, so compile with the zsh the panes run

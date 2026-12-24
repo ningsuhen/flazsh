@@ -1306,3 +1306,59 @@ fn help_exits_zero_and_bad_usage_is_plain_text() {
     let err = String::from_utf8_lossy(&missing.stderr);
     assert!(err.contains("/nonexistent-flazsh-profile: "), "{err}");
 }
+
+#[test]
+fn secrets_and_inherited_values_never_reach_the_store() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("input.zsh"),
+        r#"
+typeset -ga FLAZSH_BUILD_GLOBALS=(MY_CONFIG API_TOKEN db_password AWS_SECRET_ACCESS_KEY CACHE_URL SSH_KEY_PATH INHERITED)
+typeset -g MY_CONFIG=kept
+export API_TOKEN=fixture-from-rc
+typeset -g db_password=fixture-unexported
+export CACHE_URL=fixture-address
+export SSH_KEY_PATH=/fixture/identity
+"#,
+    )
+    .unwrap();
+    let built = fixture.build_with(&[
+        ("AWS_SECRET_ACCESS_KEY", "fixture-from-environment"),
+        ("INHERITED", "fixture-inherited"),
+    ]);
+    ok(&built);
+    let warning = String::from_utf8_lossy(&built.stderr);
+    assert!(warning.contains("looks like a secret"), "{warning}");
+    assert!(warning.contains("API_TOKEN"), "{warning}");
+
+    let store = fixture.0.join("store");
+    for dir in [store.clone(), store.join("generations")] {
+        let mode = fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+    }
+    let mut written = Vec::new();
+    for entry in fs::read_dir(store.join("current")).unwrap() {
+        written.extend(fs::read(entry.unwrap().path()).unwrap());
+    }
+    let written = String::from_utf8_lossy(&written);
+    for value in [
+        "fixture-from-rc",
+        "fixture-unexported",
+        "fixture-address",
+        "fixture-from-environment",
+        "fixture-inherited",
+    ] {
+        assert!(!written.contains(value), "{value} reached the store");
+    }
+
+    // A newer value in the shell's environment is left alone.
+    let shell = fixture.shell_with(
+        r#"builtin source "$1"; print -r -- "$API_TOKEN $MY_CONFIG $SSH_KEY_PATH""#,
+        &[("API_TOKEN", "newer")],
+    );
+    ok(&shell);
+    assert_eq!(
+        String::from_utf8_lossy(&shell.stdout),
+        "newer kept /fixture/identity\n"
+    );
+}

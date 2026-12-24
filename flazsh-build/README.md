@@ -82,7 +82,13 @@ prior generations remain available to shells mapping them. Concurrent identical
 builds reuse the same generation. Files and publication directories are synced;
 there is no generation deletion/garbage collection command.
 
-Stores contain executable private configuration; use a private directory. Build
+A variable whose name looks like it holds a secret (`*_KEY`, `*_TOKEN`,
+`*SECRET*`, `*PASSWORD`, `*_URL` and the like) is never written to a generation,
+even when declared static; the build warns with the names. Export secrets at
+shell start, for example from `.zshenv`. A variable inherited from the
+environment and left unchanged by the rc is not written either.
+
+Stores contain executable private configuration; the store is made owner-only. Build
 stdout only reports the generation path; arbitrary startup output is suppressed
 to avoid printing secrets. Failure diagnostics expose parameter names, not values.
 
